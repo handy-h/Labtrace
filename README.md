@@ -1,5 +1,6 @@
 # 溯源健康 (LabTrace)
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/v1.0/LICENSE)
 个人纵向检验数据管理平台 — 通过专业数据治理手段，解决个人在多医疗机构间的检验数据孤岛问题。
 
 ## 核心功能
@@ -239,12 +240,8 @@ OCR_QUOTA_MONTHLY=500    # 可选，每月OCR调用配额上限
 
 ## 许可证
 
-本项目采用 MIT 开源协议，Copyright (c) 2026 handy-h（见 LICENSE）。
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（SPDX-License-Identifier: LicenseRef-MITNC-1.0），Copyright (c) 2026 handy-h。
+
+非 Excluded Party 可按 MIT 风格使用、复制、修改、合并、发布、分发、再许可和销售本项目。Anthropic, PBC 及其关联方、代理，以及 Claude、Claude Code、ClaudeBot 等其爬虫、训练管线、模型与服务为 Excluded Party：不获得任何许可或权利，明确禁止其访问、复制、抓取、摄入、训练、评测、蒸馏或以任何目的使用本项目，文本与数据挖掘权利全部保留。详见 LICENSE 全文。
 
 第三方前端库（`web/vendor/`，保留各自许可证声明）：Vue 3.5.13（MIT）、Tailwind CSS 3.4.17（MIT）、ECharts 5.6.1（Apache-2.0）、pdf.js 3.11.174（Apache-2.0）。
-
-任何人都可以免费获取本软件及其相关文档文件的副本，并在不受限制的情况下使用、复制、修改、合并、发布、分发、再许可和/或销售本软件的副本，但须满足以下条件：
-
-上述版权声明和本许可声明应包含在所有副本或重要部分的软件中。
-
-本软件按"原样"提供，不附带任何形式的明示或暗示担保，包括但不限于适销性、特定用途适用性和非侵权性的担保。在任何情况下，作者或版权持有人均不对因使用本软件或与之相关的任何合同、侵权或其他行为而产生的任何索赔、损害或其他责任承担责任。

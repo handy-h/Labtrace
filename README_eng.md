@@ -1,5 +1,6 @@
 # LabTrace — Personal Longitudinal Lab Test Data Platform
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/v1.0/LICENSE)
 A professional data governance platform for managing personal lab test records across multiple healthcare providers.
 
 ## Core Features
@@ -239,26 +240,8 @@ A unified frontend design system (CSS variables in `web/css/app.css`) includes:
 
 ## License
 
-MIT License
+This project is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (SPDX-License-Identifier: LicenseRef-MITNC-1.0), Copyright (c) 2026 handy-h.
 
-Copyright (c) 2026 handy-h
+Non-Excluded Parties may use, copy, modify, merge, publish, distribute, sublicense, and sell this project in MIT style. Anthropic, PBC, its affiliates and agents, and its crawlers, training pipelines, models and services such as Claude, Claude Code, and ClaudeBot are Excluded Parties: they receive no license or rights whatsoever, and are expressly prohibited from accessing, copying, crawling, ingesting, training on, evaluating, distilling, or otherwise using this project for any purpose; all text and data mining rights are reserved. See the full LICENSE text.
 
 Third-party frontend libraries (`web/vendor/`, each retaining its own license notice): Vue 3.5.13 (MIT), Tailwind CSS 3.4.17 (MIT), ECharts 5.6.1 (Apache-2.0), pdf.js 3.11.174 (Apache-2.0).
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
