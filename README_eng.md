@@ -13,7 +13,7 @@ A professional data governance platform for managing personal lab test records a
 - **Calculated Cross-Check** — Pre-validation before database insertion (e.g., Total Protein = Albumin + Globulin)
 - **Imaging Report Management** — Upload imaging report images/PDFs, OCR recognition, mapping wizard for field extraction
 - **Batch Import** — Upload multiple lab/imaging reports at once with bulk OCR recognition and ingestion
-- **Data Privacy** — Local SQLite storage with AES-256-GCM encrypted backups
+- **Data Privacy** — Local SQLite storage, bound to loopback by default; backups are **plaintext** zip files (not encrypted) — store them accordingly
 
 ## Technology Stack
 
@@ -21,10 +21,10 @@ A professional data governance platform for managing personal lab test records a
 |-------|------------|
 | Backend | Go 1.25 + Gin v1.12 |
 | Database | SQLite3 (WAL mode) |
-| Frontend | Vue 3 + Tailwind CSS (CDN) |
+| Frontend | Vue 3 + Tailwind CSS (local vendor files, no CDN, no build step) |
 | Charts | ECharts 5 |
 | OCR | Alibaba Cloud OCR Unified Recognition API |
-| Encryption | AES-256-GCM |
+| Security | Loopback binding + CSRF protection + rate limiting (no login auth; see security notes) |
 
 ## Quick Start
 
@@ -37,7 +37,7 @@ A professional data governance platform for managing personal lab test records a
 
 ```bash
 cp .env.example .env
-# Edit .env and fill in DB_KEY and Alibaba Cloud OCR credentials
+# Edit .env and fill in Alibaba Cloud OCR credentials (optional); see .env.example for HOST/PORT etc.
 ```
 
 ### 3. Build and Run
@@ -55,7 +55,11 @@ CGO_ENABLED=1 go build -o labtrace .
 
 > **Note**: The Makefile relies on bash and Linux utilities. On Windows, use the PowerShell script `.\labtrace.ps1` instead.
 
-The service listens on `http://localhost:8080` by default. Open it in your browser to get started.
+The service listens on `http://127.0.0.1:8080` (this machine only) by default.
+
+> **Security warning**: this app has **no login authentication**. With the default loopback binding only this machine can reach it; setting `HOST=0.0.0.0` in `.env` lets any device on the LAN read/write all medical data without authentication. Do not change it unless you have outer protection (reverse-proxy auth, firewall).
+>
+> **Deployment shape**: not a single-file program — the binary must run alongside the `web/` directory and `.env` (static files and config are read via relative paths).
 
 ### 4. Makefile Commands
 
@@ -67,7 +71,9 @@ The service listens on `http://localhost:8080` by default. Open it in your brows
 | `make stop` | Graceful shutdown |
 | `make test` | Run unit tests |
 | `make lint` | Static code check (go vet) |
-| `make clean` | Clean temporary files, caches, and binary (preserves data/) |
+| `make clean` | Clean build artifacts and logs in this directory (preserves data/; refuses while running) |
+| `make clean-cache` | Clean the whole Go cache (affects all Go projects) |
+| `make audit` | Mapping consistency audit (read-only; run after changing matching rules) |
 | `make rebuild` | Clean then build |
 | `make restart` | Stop then start |
 
@@ -86,7 +92,7 @@ LabTrace/
 │   ├── database/
 │   │   ├── db.go                    # SQLite connection management
 │   │   ├── migrations.go            # DDL migrations (15 tables)
-│   │   └── seed.go                  # Seed data initialization
+│   │   └── seed.go                  # No-op: no preset data is seeded
 │   ├── models/
 │   │   ├── models.go                # Data model definitions
 │   │   └── imaging.go               # Imaging report data models
@@ -115,7 +121,6 @@ LabTrace/
 │   │   ├── ocr_mapping.go           # OCR field mapping
 │   │   ├── ocr_quota.go             # OCR quota management
 │   │   ├── imaging_ocr_service.go   # Imaging report OCR processing
-│   │   ├── rule_service.go          # Parsing rule matching
 │   │   ├── unit_service.go          # Unit conversion engine
 │   │   ├── reference_service.go     # Dynamic reference range matching
 │   │   ├── flag_service.go          # Flag calculation
@@ -123,10 +128,13 @@ LabTrace/
 │   │   ├── dict_service.go          # Data dictionary mapping
 │   │   ├── testitem_service.go      # Test item service (Backfill, etc.)
 │   │   ├── trend_service.go         # Trend data aggregation
-│   │   ├── backup_service.go        # Encrypted backup
+│   │   ├── dedup_service.go         # Content-fingerprint dedup
+│   │   ├── vendor_service.go        # Frontend vendor check (local files, no runtime download)
+│   │   ├── backup_service.go        # Plaintext zip backup export/restore
 │   │   └── audit_service.go         # Audit log service
-│   └── middleware/cors.go           # CORS middleware
-├── web/                             # Frontend (Vue 3 via CDN, no build step)
+│   └── middleware/                  # CORS + CSRF + rate-limit middleware
+├── web/                             # Frontend (local vendor libs, no build step, no CDN)
+│   ├── vendor/                      # Vue/ECharts/pdf.js/Tailwind local files (committed)
 │   ├── index.html                   # Entry HTML
 │   ├── css/app.css                  # Global styles & design system
 │   └── js/
@@ -157,10 +165,8 @@ LabTrace/
 │   └── uploads/                     # Uploaded files
 ├── docs/                            # Documentation
 │   ├── requirements/                # Requirements & mockups
-│   └── bugfix/                      # Bug fix records
-└── example/                         # Example data
-    ├── 134954174_2079561093.pdf     # Sample lab report PDF
-    └── ocr.txt                      # Sample OCR result
+│   ├── bugfix/                      # Bug fix records
+│   └── code-review/                 # Code review & fix records
 ```
 
 ## API Overview
@@ -178,7 +184,7 @@ Base path: `/api/v1`. Unified response format: `{"code":0,"message":"ok","data":
 | Calculated Rules | 4 | CRUD |
 | OCR / Lab Reports | 12 | Upload / recognize / verify / ingest / re-OCR / blocks / mapping / image |
 | OCR Quota | 2 | Query / update monthly usage |
-| Imaging Reports | 15 | Upload / recognize / verify / ingest / re-OCR / mapping / templates |
+| Imaging Reports | 13 | Types / exam items / upload / recognize / verify / ingest / re-OCR / mapping |
 | Batch Import (Lab) | 2 | Batch upload / batch confirm ingestion |
 | Batch Import (Imaging) | 2 | Batch upload / batch confirm ingestion |
 | Hospital Rules | 4 | CRUD |
@@ -187,6 +193,9 @@ Base path: `/api/v1`. Unified response format: `{"code":0,"message":"ok","data":
 | Dashboard | 2 | Statistics & anomaly list |
 | Backup | 4 | Export / import / list / delete |
 | Audit Log | 1 | Query |
+| Health Check | 1 | /ping |
+
+76 endpoints under `/api/v1` in total, plus `GET /api/csrf-token` for the CSRF token.
 
 ## OCR Configuration
 
@@ -198,13 +207,13 @@ ALI_ACCESS_KEY_SECRET=yourAccessKeySecret
 OCR_QUOTA_MONTHLY=500    # Optional: monthly API call limit
 ```
 
-**OCR Quota Management**: The system automatically tracks monthly OCR API call counts. View usage and manually calibrate on the Settings page.
+**OCR Quota Management**: The system tracks monthly OCR API calls and blocks calls beyond the `OCR_QUOTA_MONTHLY` limit. View usage and manually calibrate on the Settings page.
 
 Reference: https://help.aliyun.com/zh/ocr/product-overview/ocr-unified-identification/
 
 ## UI Views
 
-8 main views:
+Main UI (11 view components):
 1. **Dashboard** — Stat cards, anomaly filtering, summary table
 2. **OCR Upload (Lab)** — File upload + immersive comparison view (synchronized original image + data grid) + mapping wizard
 3. **OCR Upload (Imaging)** — Imaging report upload + OCR recognition + imaging mapping wizard
@@ -212,7 +221,7 @@ Reference: https://help.aliyun.com/zh/ocr/product-overview/ocr-unified-identific
 5. **Subject Management** — List + detail panel + auto age calculation
 6. **Test Item Library** — Standard items + alias mapping + reference ranges + unit conversion + calculated rules
 7. **Trend Analysis** — ECharts line charts + dynamic reference bands + drill-down
-8. **Settings** — Key management, backup & restore, OCR quota, audit log
+8. **Settings** — Backup & restore, OCR quota, audit log
 
 ## Design System
 
@@ -221,11 +230,20 @@ A unified frontend design system (CSS variables in `web/css/app.css`) includes:
 - Spacing / shadow / border-radius variables
 - Reusable component styles (data table, modal, search input, etc.)
 
+## Security & Privacy Notes
+
+- **No login authentication**: bound to `127.0.0.1` by default. Read the warning above before setting `HOST=0.0.0.0`.
+- **Backups are not encrypted**: exported zips contain the full database and uploads in plaintext; guard them like the medical data they are.
+- **Secrets stay out of git**: `.env`, `.codex/config.toml` and similar files are gitignored. The repository history once contained a local tool config with a real token and unredacted fix documents; that token must be rotated server-side, and history cleanup is the owner's decision.
+- **CI**: `.github/workflows/ci.yml` (go vet/test + JS syntax check) and Dependabot only run on GitHub. This repo is also pushed to Codeup, which has no equivalent pipeline — run `make lint && make test` locally before pushing.
+
 ## License
 
 MIT License
 
-Copyright (c) 2025 LabTrace
+Copyright (c) 2026 handy-h
+
+Third-party frontend libraries (`web/vendor/`, each retaining its own license notice): Vue 3.5.13 (MIT), Tailwind CSS 3.4.17 (MIT), ECharts 5.6.1 (Apache-2.0), pdf.js 3.11.174 (Apache-2.0).
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

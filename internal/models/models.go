@@ -13,7 +13,7 @@ type Subject struct {
 // SubjectSummary — 列表用（含统计）
 type SubjectSummary struct {
 	Subject
-	ReportCount   int64  `json:"report_count"`
+	ReportCount    int64  `json:"report_count"`
 	LastReportDate string `json:"last_report_date,omitempty"`
 }
 
@@ -52,7 +52,7 @@ type ReferenceInterval struct {
 	Gender           string   `json:"gender"` // 男 | 女 | 不限
 	AgeMin           *float64 `json:"age_min,omitempty"`
 	AgeMax           *float64 `json:"age_max,omitempty"`
-	AgeUnit          string   `json:"age_unit"` // 岁 | 天
+	AgeUnit          string   `json:"age_unit"` // 岁 | 月 | 天
 	ValueMin         *float64 `json:"value_min,omitempty"`
 	ValueMax         *float64 `json:"value_max,omitempty"`
 	ValueType        string   `json:"value_type"` // numeric | titer | qualitative
@@ -74,12 +74,12 @@ type UnitConversion struct {
 
 // CalculationRule — 计算校验规则
 type CalculationRule struct {
-	ID           int64  `json:"id"`
-	Name         string `json:"name"`
-	Formula      string `json:"formula"`
-	Threshold    float64 `json:"threshold"`
-	TestItemIDs  string `json:"test_item_ids"` // JSON array
-	CreatedAt    string `json:"created_at"`
+	ID          int64   `json:"id"`
+	Name        string  `json:"name"`
+	Formula     string  `json:"formula"`
+	Threshold   float64 `json:"threshold"`
+	TestItemIDs string  `json:"test_item_ids"` // JSON array
+	CreatedAt   string  `json:"created_at"`
 }
 
 // LabReport — 检验报告单
@@ -96,32 +96,32 @@ type LabReport struct {
 	CreatedAt        string `json:"created_at"`
 
 	// Joined fields
-	SubjectName      string       `json:"subject_name,omitempty"`
-	HospitalName     string       `json:"hospital_name,omitempty"`
-	Categories       string       `json:"categories,omitempty"` // 检验项目分类（逗号分隔）
-	Items            []ReportItem `json:"items,omitempty"`
+	SubjectName  string       `json:"subject_name,omitempty"`
+	HospitalName string       `json:"hospital_name,omitempty"`
+	Categories   string       `json:"categories,omitempty"` // 检验项目分类（逗号分隔）
+	Items        []ReportItem `json:"items,omitempty"`
 }
 
 // ReportItem — 报告数据行
 type ReportItem struct {
-	ID              int64   `json:"id"`
-	ReportID        int64   `json:"report_id"`
-	TestItemID      *int64  `json:"test_item_id,omitempty"`
-	OriginalValue   string  `json:"original_value"`
+	ID              int64    `json:"id"`
+	ReportID        int64    `json:"report_id"`
+	TestItemID      *int64   `json:"test_item_id,omitempty"`
+	OriginalValue   string   `json:"original_value"`
 	NormalizedValue *float64 `json:"normalized_value,omitempty"`
-	OriginalUnit    string  `json:"original_unit"`
-	NormalizedUnit  string  `json:"normalized_unit"`
-	Confidence      int     `json:"confidence"`
-	RefIntervalID   *int64  `json:"ref_interval_id,omitempty"`
-	Flag            string  `json:"flag"` // H|L|阳性|阴性|normal
-	RowNotes        string  `json:"row_notes"`
-	OCRBBox         string  `json:"ocr_bbox,omitempty"` // JSON: {x,y,w,h}
-	CreatedAt       string  `json:"created_at"`
+	OriginalUnit    string   `json:"original_unit"`
+	NormalizedUnit  string   `json:"normalized_unit"`
+	Confidence      int      `json:"confidence"`
+	RefIntervalID   *int64   `json:"ref_interval_id,omitempty"`
+	Flag            string   `json:"flag"` // H|L|阳性|阴性|normal
+	RowNotes        string   `json:"row_notes"`
+	OCRBBox         string   `json:"ocr_bbox,omitempty"` // JSON: {x,y,w,h}
+	CreatedAt       string   `json:"created_at"`
 
 	// Joined fields
-	TestItemName   string `json:"test_item_name,omitempty"`
+	TestItemName    string `json:"test_item_name,omitempty"`
 	RefIntervalText string `json:"ref_interval_text,omitempty"`
-	Category       string `json:"category,omitempty"`
+	Category        string `json:"category,omitempty"`
 }
 
 // HospitalRule — 医院解析规则
@@ -129,7 +129,8 @@ type HospitalRule struct {
 	ID             int64  `json:"id"`
 	HospitalID     int64  `json:"hospital_id"`
 	RuleName       string `json:"rule_name"`
-	ColumnMappings string `json:"column_mappings"` // JSON
+	ColumnMappings string `json:"column_mappings"`     // JSON
+	RuleType       string `json:"rule_type,omitempty"` // lab_mapping | imaging_mapping
 	CreatedAt      string `json:"created_at"`
 	UpdatedAt      string `json:"updated_at"`
 }
@@ -145,13 +146,14 @@ type Backup struct {
 
 // AuditLog — 审计日志
 type AuditLog struct {
-	ID         int64  `json:"id"`
-	Action     string `json:"action"`
+	ID          int64  `json:"id"`
+	Action      string `json:"action"`
 	ActionLabel string `json:"action_label"`
-	EntityType string `json:"entity_type"`
-	EntityID   int64  `json:"entity_id"`
-	Details    string `json:"details"` // JSON
-	CreatedAt  string `json:"created_at"`
+	EntityType  string `json:"entity_type"`
+	EntityID    int64  `json:"entity_id"`
+	Details     string `json:"details"` // JSON
+	Signature   string `json:"signature,omitempty"`
+	CreatedAt   string `json:"created_at"`
 
 	// Joined fields
 	SampleDate string `json:"sample_date,omitempty"`
@@ -160,10 +162,10 @@ type AuditLog struct {
 // --- Request / Response helpers ---
 
 type PaginatedResponse struct {
-	Data       interface{} `json:"data"`
-	Total      int64       `json:"total"`
-	Page       int         `json:"page"`
-	PageSize   int         `json:"page_size"`
+	Data     interface{} `json:"data"`
+	Total    int64       `json:"total"`
+	Page     int         `json:"page"`
+	PageSize int         `json:"page_size"`
 }
 
 type APIResponse struct {

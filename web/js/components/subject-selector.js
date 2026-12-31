@@ -8,15 +8,19 @@ const SubjectSelector = Vue.defineComponent({
   },
   emits: ['change'],
   template: `
-  <div class="relative" v-click-outside="close">
-    <span class="cursor-pointer hover:text-white" @click="open = !open">
+  <div ref="rootEl" class="relative">
+    <button type="button" class="cursor-pointer hover:text-white bg-transparent border-0 text-inherit" @click="open = !open" aria-haspopup="listbox" :aria-expanded="open">
       受检者: <span :class="currentId ? 'text-blue-400' : ''">{{currentId ? currentName : '未选择'}}</span>
-    </span>
-    <div v-if="open" class="absolute right-0 top-full mt-2 w-56 bg-white rounded-lg shadow-lg border z-50 text-slate-800">
+    </button>
+    <div v-if="open" class="absolute right-0 top-full mt-2 w-56 bg-white rounded-lg shadow-lg border z-50 text-slate-800" role="listbox" aria-label="选择受检者">
       <div class="p-2">
-        <input v-model="filterText" placeholder="搜索受检者..." class="w-full border rounded px-2 py-1 text-sm" @click.stop>
+        <input v-model="filterText" placeholder="搜索受检者..." aria-label="搜索受检者" class="w-full border rounded px-2 py-1 text-sm" @click.stop>
       </div>
       <div class="max-h-60 overflow-auto">
+        <div v-if="currentId" @click="clearSelection"
+             class="px-3 py-2 text-sm cursor-pointer hover:bg-blue-50 text-slate-500 border-b">
+          ✕ 取消选择（未选择）
+        </div>
         <div v-for="s in filteredSubjects" :key="s.id"
              @click="select(s)"
              :class="['px-3 py-2 text-sm cursor-pointer hover:bg-blue-50', s.id == currentId ? 'bg-blue-100 font-medium' : '']">
@@ -29,11 +33,13 @@ const SubjectSelector = Vue.defineComponent({
   setup(props, { emit }) {
     const open = Vue.ref(false);
     const filterText = Vue.ref('');
+    const rootEl = Vue.ref(null);
 
     const filteredSubjects = Vue.computed(() => {
-      if (!filterText.value) return props.subjects;
+      const list = props.subjects || [];
+      if (!filterText.value) return list;
       const q = filterText.value.toLowerCase();
-      return props.subjects.filter(s => s.name.toLowerCase().includes(q));
+      return list.filter(s => (s.name || '').toLowerCase().includes(q));
     });
 
     function select(s) {
@@ -41,20 +47,19 @@ const SubjectSelector = Vue.defineComponent({
       open.value = false;
       filterText.value = '';
     }
-
-    function close() {
+    function clearSelection() {
+      emit('change', null, '未选择');
       open.value = false;
+      filterText.value = '';
     }
-
-    // 点击外部关闭
+    function close() { open.value = false; }
+    // 外部点击：以组件根元素 contains 判断（不用 closest('.relative') 误判其他 relative 元素）
     function onClickDocument(e) {
-      if (open.value && !e.target.closest('.relative')) {
-        open.value = false;
-      }
+      if (open.value && rootEl.value && !rootEl.value.contains(e.target)) open.value = false;
     }
     Vue.onMounted(() => document.addEventListener('click', onClickDocument));
     Vue.onUnmounted(() => document.removeEventListener('click', onClickDocument));
 
-    return { open, filterText, filteredSubjects, select, close };
+    return { open, filterText, filteredSubjects, select, clearSelection, close, rootEl };
   }
 });

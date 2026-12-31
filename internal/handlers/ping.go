@@ -8,9 +8,9 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// Version is set from the main package via ldflags at build time.
-// This avoids a circular dependency (handlers importing main).
-var Version = "0.8.0"
+// Version is set by the main package at startup from the build-time
+// version variable (see main.go), so /ping reports the real version.
+var Version = "dev"
 
 // Ping health check
 func Ping(c *gin.Context) {

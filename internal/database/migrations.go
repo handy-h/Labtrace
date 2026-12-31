@@ -48,7 +48,7 @@ func migrate(db *sql.DB) error {
 		gender TEXT NOT NULL DEFAULT '不限' CHECK(gender IN ('男','女','不限')),
 		age_min REAL,
 		age_max REAL,
-		age_unit TEXT NOT NULL DEFAULT '岁' CHECK(age_unit IN ('岁','天')),
+		age_unit TEXT NOT NULL DEFAULT '岁' CHECK(age_unit IN ('岁','月','天')),
 		value_min REAL,
 		value_max REAL,
 		value_type TEXT NOT NULL DEFAULT 'numeric' CHECK(value_type IN ('numeric','titer','qualitative')),
@@ -88,7 +88,6 @@ func migrate(db *sql.DB) error {
 		whole_report_notes TEXT NOT NULL DEFAULT '',
 		created_at TEXT NOT NULL DEFAULT (datetime('now'))
 	);
-	CREATE UNIQUE INDEX IF NOT EXISTS idx_reports_md5 ON lab_reports(file_md5) WHERE file_md5 != '';
 
 	CREATE TABLE IF NOT EXISTS report_items (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -173,7 +172,6 @@ func migrate(db *sql.DB) error {
 		created_at TEXT NOT NULL DEFAULT (datetime('now')),
 		updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 	);
-	CREATE UNIQUE INDEX IF NOT EXISTS idx_imaging_reports_md5 ON imaging_reports(file_md5) WHERE file_md5 != '';
 
 	CREATE INDEX IF NOT EXISTS idx_report_items_report_id    ON report_items(report_id);
 	CREATE INDEX IF NOT EXISTS idx_report_items_test_item_id ON report_items(test_item_id);
@@ -184,10 +182,18 @@ func migrate(db *sql.DB) error {
 	CREATE INDEX IF NOT EXISTS idx_lab_reports_sample_date   ON lab_reports(sample_date);
 	CREATE INDEX IF NOT EXISTS idx_test_items_standard_name  ON test_items(standard_name);
 	CREATE INDEX IF NOT EXISTS idx_aliases_alias_name        ON test_item_aliases(alias_name);
+	CREATE INDEX IF NOT EXISTS idx_aliases_hospital          ON test_item_aliases(hospital_id);
 	`
 
-	_, err := db.Exec(ddl)
+	// 建表与补列在单个事务内执行：中途失败整体回滚，不留半成品 schema。
+	// 注意：老库已有表的 CHECK 约束/列类型不会被 CREATE TABLE IF NOT EXISTS 同步
+	// （SQLite 不支持改 CHECK，需重建表）；新约束只对新库生效，代码层校验兜底。
+	tx, err := db.Begin()
 	if err != nil {
+		return fmt.Errorf("begin migration tx: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(ddl); err != nil {
 		return err
 	}
 
@@ -206,24 +212,48 @@ func migrate(db *sql.DB) error {
 		`ALTER TABLE audit_logs ADD COLUMN signature TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range alterStmts {
-		_, err := db.Exec(stmt)
-		if err != nil {
-			// SQLite "duplicate column name" error messages
-			msg := err.Error()
-			if !strings.Contains(msg, "duplicate column name") {
+		if _, err := tx.Exec(stmt); err != nil {
+			if !strings.Contains(err.Error(), "duplicate column name") {
 				return fmt.Errorf("migration failed: %s: %w", stmt, err)
 			}
 		}
 	}
+	// test_item_name 是补列，索引必须在补列之后建
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_report_items_name ON report_items(test_item_name)`); err != nil {
+		return fmt.Errorf("create idx_report_items_name: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit migration tx: %w", err)
+	}
 
-	// ── 数据约束加固 ────────────────────────────────────────────────────────
-	// test_items.standard_name 唯一索引（2026-10-02）。
-	// 背景：匹配算法的「标准名精确匹配」是取首行命中，若存在重名标准项，
-	// 匹配结果将不确定；且包含匹配的最短名/最长名规则也会被污染。
-	// 这里用容错方式创建：老库若已有重名（历史脏数据），唯一索引会创建失败，
-	// 此时只记录告警、不阻断启动——启动后用 `make audit` 定位并人工合并重名项。
-	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_test_items_std_name_uniq ON test_items(standard_name)`); err != nil {
-		log.Printf("[migrate] 警告：test_items.standard_name 唯一索引创建失败（可能存在重名标准项目，请先合并）：%v", err)
+	// ── 唯一索引容错创建 ────────────────────────────────────────────────────
+	// 老库若已有重复数据（重名标准项目、重复 file_md5），唯一索引会创建失败。
+	// 此前 md5 唯一索引写在主 DDL 里，失败会让整个服务起不来且无降级路径。
+	// 现在与 standard_name 一致：只醒目告警、不阻断启动，请用 `make audit`
+	// 或手工合并重复数据后重启，索引会自动补建。
+	uniqueIndexes := []struct{ name, stmt, hint string }{
+		{"idx_reports_md5",
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_reports_md5 ON lab_reports(file_md5) WHERE file_md5 != ''`,
+			"lab_reports 存在重复 file_md5，文件级去重暂未生效，请清理重复报告"},
+		{"idx_imaging_reports_md5",
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_imaging_reports_md5 ON imaging_reports(file_md5) WHERE file_md5 != ''`,
+			"imaging_reports 存在重复 file_md5，文件级去重暂未生效，请清理重复报告"},
+		{"idx_test_items_std_name_uniq",
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_test_items_std_name_uniq ON test_items(standard_name)`,
+			"test_items 存在重名标准项目，名称匹配结果不确定，请先合并重名项"},
+	}
+	for _, ui := range uniqueIndexes {
+		if _, err := db.Exec(ui.stmt); err != nil {
+			log.Printf("[migrate] ⚠️ 警告：唯一索引 %s 创建失败：%s（%v）", ui.name, ui.hint, err)
+		}
+	}
+
+	// 重名标准项目醒目提示（即使索引已存在也查一遍，覆盖手工改库等情况）
+	var dupNames int
+	if err := db.QueryRow(
+		`SELECT COUNT(*) FROM (SELECT standard_name FROM test_items GROUP BY standard_name HAVING COUNT(*) > 1)`,
+	).Scan(&dupNames); err == nil && dupNames > 0 {
+		log.Printf("[migrate] ⚠️ 警告：存在 %d 个重名标准项目，匹配结果不确定，请用 make audit 定位并合并", dupNames)
 	}
 
 	return nil

@@ -1,14 +1,14 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="zh-CN">
     <head>
         <meta charset="UTF-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <base href="/web/" />
-        <link rel="icon" type="image/svg+xml" href="favicon.svg" />
-        <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png" />
+        <link rel="icon" type="image/svg+xml" href="favicon.svg?v=20261231-1" />
+        <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png?v=20261231-1" />
         <title>溯源健康 LabTrace</title>
-        <!-- Tailwind CSS Play CDN 不支持 SRI (动态加载脚本) - 存在供应链风险 -->
-        <script src="https://cdn.tailwindcss.com"></script>
+        <!-- Tailwind CSS 3.4.17 本地文件 -->
+        <script src="/vendor/tailwind-3.4.17.js?v=20261231-1"></script>
         <script>
         tailwind.config = {
           theme: {
@@ -32,21 +32,23 @@
         }
         </script>
         <!-- Vue 3.5.13 -->
-        <script src="/vendor/vue.global.prod.js"></script>
-        <!-- ECharts 5.6.0 -->
-        <script src="/vendor/echarts.min.js"></script>
+        <script src="/vendor/vue.global.prod.js?v=20261231-1"></script>
+        <!-- ECharts 5.6.1 -->
+        <script src="/vendor/echarts.min.js?v=20261231-1"></script>
         <!-- pdf.js 3.11.174 -->
-        <script src="/vendor/pdf.min.js"></script>
+        <script src="/vendor/pdf.min.js?v=20261231-1"></script>
         <!-- pdf.worker 通过 URL 赋值加载 -->
-        <script>pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdf.worker.min.js';</script>
-        <link rel="stylesheet" href="css/app.css" />
+        <script>pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdf.worker.min.js?v=20261231-1';</script>
+        <link rel="stylesheet" href="css/app.css?v=20261231-1" />
     </head>
     <body class="font-sans" style="background: var(--color-bg); color: var(--color-text)">
         <div id="app">
             <!-- 顶栏 -->
             <header
-                class="h-14 bg-slate-800 text-white flex items-center px-4 select-none"
+                class="lt-header h-14 bg-slate-800 text-white flex items-center px-4 select-none"
             >
+                <button type="button" class="sidebar-toggle" @click="sidebarOpen = !sidebarOpen"
+                        aria-label="展开/收起侧栏导航" :aria-expanded="sidebarOpen">☰</button>
                 <div class="flex items-center gap-3 min-w-0">
                     <span class="text-xl font-bold tracking-wide text-blue-400"
                         >LabTrace</span
@@ -55,11 +57,14 @@
                         >溯源健康</span
                     >
                 </div>
-                <div class="flex-1 flex justify-center px-8 relative">
+                <div class="lt-search flex-1 flex justify-center px-8 relative">
+                    <label class="sr-only" for="global-search">全局搜索</label>
                     <input
+                        id="global-search"
                         type="text"
                         v-model="globalSearchQuery"
-                        placeholder="全局搜索
+                        placeholder="全局搜索（受检者 / 检验项目）"
+                        aria-label="全局搜索"
                         class="w-full max-w-md px-3 py-1.5 rounded bg-slate-700 text-white placeholder-slate-400 text-sm border border-slate-600 focus:outline-none focus:border-blue-500"
                     />
                     <search-dropdown
@@ -82,19 +87,21 @@
             <div class="flex" style="height: calc(100vh - 3.5rem)">
                 <!-- 侧栏导航 -->
                 <nav
-                    class="w-56 bg-slate-900 text-slate-300 flex flex-col select-none"
+                    class="lt-sidebar w-56 bg-slate-900 text-slate-300 flex flex-col select-none"
+                    :class="{ 'sidebar-open': sidebarOpen }"
+                    aria-label="主导航"
                 >
                     <div class="flex-1 py-4">
                         <a
                             v-for="item in navItems"
                             :key="item.hash"
                             :href="'#' + item.hash"
-                            @click="currentView = item.hash"
+                            @click="currentView = item.hash; sidebarOpen = false"
                             :class="['flex items-center gap-3 px-4 py-2.5 text-sm transition-colors',
                     currentView === item.hash ? 'bg-slate-700 text-white border-r-2 border-blue-400' : 'hover:bg-slate-800 hover:text-white']"
                         >
                             <span class="w-5 text-center">{{ item.icon }}</span>
-                            <span>{{ item.label }}</span>
+                            <span class="nav-label">{{ item.label }}</span>
                         </a>
                     </div>
                     <div
@@ -104,8 +111,11 @@
                     </div>
                 </nav>
 
-                <!-- 主内�?-->
+                <!-- 主内容 -->
                 <main class="flex-1 overflow-auto">
+                    <div v-if="subjectsError" role="alert" class="error-banner">{{ subjectsError }}
+                        <button type="button" class="btn-ghost" @click="loadSubjects">重试</button>
+                    </div>
                     <component
                         :is="currentComponent"
                         :key="currentView"
@@ -123,6 +133,7 @@
             if (typeof Vue === 'undefined') missing.push('Vue 3');
             if (typeof echarts === 'undefined') missing.push('ECharts');
             if (typeof pdfjsLib === 'undefined') missing.push('pdf.js');
+            if (typeof tailwind === 'undefined') missing.push('Tailwind');
             if (missing.length) {
               var el = document.createElement('div');
               el.style.cssText = 'position:fixed;top:0;left:0;right:0;background:#c53030;color:#fff;padding:8px 16px;text-align:center;font-size:14px;z-index:9999';
@@ -132,25 +143,25 @@
           }, 2000);
         })();
         </script>
-        <script src="js/api.js?v=2"></script>
-        <script src="js/utils.js?v=2"></script>
-        <script src="js/components/data-table.js?v=2"></script>
-        <script src="js/components/crud-modal.js?v=2"></script>
-        <script src="js/components/search-dropdown.js?v=2"></script>
-        <script src="js/components/subject-selector.js?v=2"></script>
-        <script src="js/components/sparkline.js?v=2"></script>
-        <script src="js/components/drilldown-popup.js?v=2"></script>
-        <script src="js/views/dashboard.js?v=2"></script>
-        <script src="js/views/ocr-mapping-wizard.js?v=2"></script>
-        <script src="js/views/imaging-mapping-wizard.js?v=3"></script>
-        <script src="js/views/ocr-import.js?v=4"></script>
-        <script src="js/views/subjects.js?v=2"></script>
-        <script src="js/views/test-items.js?v=2"></script>
-        <script src="js/views/trend.js?v=3"></script>
-        <script src="js/views/settings.js?v=2"></script>
-        <script src="js/views/reports.js?v=1"></script>
-        <script src="js/views/batch_import.js?v=2"></script>
-        <script src="js/views/batch_import_imaging.js?v=2"></script>
-        <script src="js/app.js?v=2"></script>
+        <script src="js/api.js?v=20261231-1"></script>
+        <script src="js/utils.js?v=20261231-1"></script>
+        <script src="js/components/data-table.js?v=20261231-1"></script>
+        <script src="js/components/crud-modal.js?v=20261231-1"></script>
+        <script src="js/components/search-dropdown.js?v=20261231-1"></script>
+        <script src="js/components/subject-selector.js?v=20261231-1"></script>
+        <script src="js/components/sparkline.js?v=20261231-1"></script>
+        <script src="js/components/drilldown-popup.js?v=20261231-1"></script>
+        <script src="js/views/dashboard.js?v=20261231-1"></script>
+        <script src="js/views/ocr-mapping-wizard.js?v=20261231-1"></script>
+        <script src="js/views/imaging-mapping-wizard.js?v=20261231-1"></script>
+        <script src="js/views/ocr-import.js?v=20261231-1"></script>
+        <script src="js/views/subjects.js?v=20261231-1"></script>
+        <script src="js/views/test-items.js?v=20261231-1"></script>
+        <script src="js/views/trend.js?v=20261231-1"></script>
+        <script src="js/views/settings.js?v=20261231-1"></script>
+        <script src="js/views/reports.js?v=20261231-1"></script>
+        <script src="js/views/batch_import.js?v=20261231-1"></script>
+        <script src="js/views/batch_import_imaging.js?v=20261231-1"></script>
+        <script src="js/app.js?v=20261231-1"></script>
     </body>
 </html>

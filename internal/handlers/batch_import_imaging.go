@@ -3,15 +3,13 @@ package handlers
 import (
 	"crypto/md5"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
-	"io"
-	"mime/multipart"
 	"net/http"
-	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 
+	"labtrace/internal/appconst"
 	"labtrace/internal/config"
 	"labtrace/internal/database"
 	"labtrace/internal/models"
@@ -40,48 +38,28 @@ type ImagingBatchUploadResponse struct {
 func UploadBatchImagingFiles(c *gin.Context) {
 	form, err := c.MultipartForm()
 	if err != nil {
-		c.JSON(http.StatusBadRequest, models.Error("解析表单失败: "+err.Error()))
+		badRequest(c, "解析表单失败")
 		return
 	}
+	defer cleanupMultipart(c)
 
 	jsonFiles := form.File["json_files"]
 	reportFiles := append(form.File["pdf_files"], form.File["image_files"]...)
 
-	if jsonFiles == nil || len(jsonFiles) == 0 {
-		c.JSON(http.StatusBadRequest, models.Error("请上传JSON文件"))
+	if len(jsonFiles) == 0 {
+		badRequest(c, "请上传JSON文件")
 		return
 	}
-	if reportFiles == nil || len(reportFiles) == 0 {
-		c.JSON(http.StatusBadRequest, models.Error("请上传报告文件（PDF或图片）"))
+	if len(reportFiles) == 0 {
+		badRequest(c, "请上传报告文件（PDF或图片）")
 		return
 	}
 
-	type filePair struct {
-		jsonFile  *multipart.FileHeader
-		imageFile *multipart.FileHeader
-	}
-	pairs := make(map[string]*filePair)
-
-	for _, f := range jsonFiles {
-		baseName := getBaseName(f.Filename)
-		if pairs[baseName] == nil {
-			pairs[baseName] = &filePair{}
-		}
-		pairs[baseName].jsonFile = f
-	}
-
-	for _, f := range reportFiles {
-		baseName := getBaseName(f.Filename)
-		if pairs[baseName] == nil {
-			pairs[baseName] = &filePair{}
-		}
-		pairs[baseName].imageFile = f
-	}
-
+	pairs, names, uploadErrors := pairBatchFiles(jsonFiles, reportFiles)
 	results := []ImagingBatchUploadResponse{}
-	uploadErrors := []string{}
 
-	for baseName, pair := range pairs {
+	for _, baseName := range names {
+		pair := pairs[baseName]
 		if pair.jsonFile == nil {
 			uploadErrors = append(uploadErrors, fmt.Sprintf("文件 %s 缺少对应的JSON文件", baseName))
 			continue
@@ -90,22 +68,18 @@ func UploadBatchImagingFiles(c *gin.Context) {
 			uploadErrors = append(uploadErrors, fmt.Sprintf("文件 %s 缺少对应的报告文件（PDF或图片）", baseName))
 			continue
 		}
-
-		f, err := pair.jsonFile.Open()
-		if err != nil {
-			uploadErrors = append(uploadErrors, fmt.Sprintf("无法打开 %s.json: %v", baseName, err))
+		if pair.imageFile.Size <= 0 || pair.imageFile.Size > appconst.MaxUploadSize {
+			uploadErrors = append(uploadErrors, fmt.Sprintf("文件 %s 报告文件大小无效或超过上限", baseName))
 			continue
 		}
-		data, err := io.ReadAll(f)
-		f.Close()
-		if err != nil {
-			uploadErrors = append(uploadErrors, fmt.Sprintf("读取 %s.json 失败: %v", baseName, err))
+		if err := validateUploadFileType(pair.imageFile.Filename, pair.imageFile.Header.Get("Content-Type")); err != nil {
+			uploadErrors = append(uploadErrors, fmt.Sprintf("文件 %s 类型不支持，仅支持 PDF、PNG、JPG、JPEG", baseName))
 			continue
 		}
 
-		var jsonData map[string]interface{}
-		if err := json.Unmarshal(data, &jsonData); err != nil {
-			uploadErrors = append(uploadErrors, fmt.Sprintf("解析 %s.json 失败: %v", baseName, err))
+		jsonData, err := readBatchJSON(pair.jsonFile)
+		if err != nil {
+			uploadErrors = append(uploadErrors, fmt.Sprintf("解析 %s.json 失败", baseName))
 			continue
 		}
 
@@ -143,73 +117,111 @@ func ConfirmBatchImagingImport(c *gin.Context) {
 		} `json:"reports"`
 	}
 
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, models.Error("请求参数错误: "+err.Error()))
+	if !bindJSONUseNumber(c, &req, appconst.MaxBatchJSONSize) {
 		return
 	}
-
-	if req.SubjectID == 0 {
-		c.JSON(http.StatusBadRequest, models.Error("请选择受检者"))
+	if req.SubjectID <= 0 {
+		badRequest(c, "请选择受检者")
 		return
 	}
 	if req.ReportType == "" {
 		req.ReportType = "OTHER"
 	}
-
-	if len(req.Reports) == 0 {
-		c.JSON(http.StatusBadRequest, models.Error("没有可导入的报告"))
+	if !imagingReportTypes[req.ReportType] {
+		badRequest(c, "report_type 无效")
 		return
+	}
+	if len(req.Reports) == 0 {
+		badRequest(c, "没有可导入的报告")
+		return
+	}
+	if exists, err := subjectExists(req.SubjectID); err != nil {
+		serverError(c, err)
+		return
+	} else if !exists {
+		badRequest(c, "指定的受检者不存在")
+		return
+	}
+	if req.HospitalID != nil && *req.HospitalID > 0 {
+		if exists, err := hospitalExists(*req.HospitalID); err != nil {
+			serverError(c, err)
+			return
+		} else if !exists {
+			badRequest(c, "指定的医院不存在")
+			return
+		}
 	}
 
 	cfg, err := config.Load()
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.Error("配置加载失败"))
+		serverError(c, err)
 		return
 	}
-	uploadDir := cfg.UploadDir
-	os.MkdirAll(uploadDir, 0755)
 
-	result := &ImportResult{Errors: []string{}}
+	result := &ImportResult{Errors: []string{}, ReportIDs: []int64{}}
+	seenNames := make(map[string]bool)
 
 	for _, report := range req.Reports {
+		displayName := filepath.Base(report.FileName)
+		if seenNames[displayName] {
+			addImportError(result, displayName, "同名文件重复提交，已跳过")
+			continue
+		}
+		seenNames[displayName] = true
+
 		if report.PDFData == "" {
-			addImportError(result, report.FileName, "缺少报告文件数据")
+			addImportError(result, displayName, "缺少报告文件数据")
+			continue
+		}
+
+		// 日期先校验再落盘，畸形日期绝不入库。
+		sampleDate := report.SampleDate
+		if sampleDate == "" {
+			sampleDate = getNestedValue(report.Data, req.Mappings.SampleDate)
+		}
+		sampleDate = extractDatePart(sampleDate)
+		if !isValidDate(sampleDate) {
+			addImportError(result, displayName, "采样日期缺失或无效")
 			continue
 		}
 
 		decodedFile, fileExt, err := decodeFileData(report.PDFData)
 		if err != nil {
-			addImportError(result, report.FileName, "解码文件失败")
+			addImportError(result, displayName, "文件数据解码失败或类型不支持（仅支持 PDF、PNG、JPG、GIF、BMP、WebP）")
+			continue
+		}
+		if len(decodedFile) == 0 || int64(len(decodedFile)) > appconst.MaxUploadSize {
+			addImportError(result, displayName, "报告文件大小无效或超过上限")
 			continue
 		}
 
 		hash := md5.Sum(decodedFile)
 		fileMD5 := hex.EncodeToString(hash[:])
 
-		var count int
-		if err := database.DB.QueryRow(`SELECT COUNT(*) FROM imaging_reports WHERE file_md5 = ?`, fileMD5).Scan(&count); err != nil {
-			addImportError(result, report.FileName, "查询重复文件失败")
+		dup, err := findDuplicateByMD5(imagingReportsTable, fileMD5)
+		if err != nil {
+			addImportError(result, displayName, "查询重复文件失败")
 			continue
 		}
-		if count > 0 {
-			addImportError(result, report.FileName, "文件已存在")
-			continue
+		if dup != nil {
+			if dup.Status == "failed" {
+				if _, err := database.DB.Exec(`DELETE FROM imaging_reports WHERE id = ?`, dup.ID); err != nil {
+					addImportError(result, displayName, "清理失败报告记录失败")
+					continue
+				}
+				removeUploadFile(dup.FilePath)
+			} else if dup.SubjectID != req.SubjectID {
+				addImportError(result, displayName, fmt.Sprintf("文件已在其他受检者名下入库（报告 #%d）", dup.ID))
+				continue
+			} else {
+				addImportError(result, displayName, fmt.Sprintf("文件已存在（报告 #%d）", dup.ID))
+				continue
+			}
 		}
 
-		filePath := filepath.Join(uploadDir, fmt.Sprintf("img_%s_%s%s", fileMD5[:12], report.FileName, fileExt))
-		if err := os.WriteFile(filePath, decodedFile, 0644); err != nil {
-			addImportError(result, report.FileName, "保存文件失败")
-			continue
-		}
-
-		sampleDate := report.SampleDate
-		if sampleDate == "" {
-			sampleDate = getNestedValue(report.Data, req.Mappings.SampleDate)
-		}
-		sampleDate = extractDatePart(sampleDate)
-		if sampleDate == "" {
-			addImportError(result, report.FileName, "缺少采样日期")
-			os.Remove(filePath)
+		filePath, err := saveUploadFile(cfg.UploadDir, fileMD5, fileExt, decodedFile)
+		if err != nil {
+			addImportError(result, displayName, "保存文件失败")
 			continue
 		}
 
@@ -229,8 +241,8 @@ func ConfirmBatchImagingImport(c *gin.Context) {
 			req.SubjectID, hospID, req.ReportType, examItemName, inspectNo, sampleDate, examSite, examDescription, diagnosisResult, filePath, fileMD5,
 		)
 		if err != nil {
-			addImportError(result, report.FileName, fmt.Sprintf("保存报告失败: %v", err))
-			os.Remove(filePath)
+			addImportError(result, displayName, "保存报告失败")
+			removeUploadFile(filePath)
 			continue
 		}
 
@@ -244,18 +256,29 @@ func ConfirmBatchImagingImport(c *gin.Context) {
 	c.JSON(http.StatusOK, models.Success(result))
 }
 
-var reDateOnly = regexp.MustCompile(`\d{4}[-/\.]\d{1,2}[-/\.]\d{1,2}`)
+var reDateOnly = regexp.MustCompile(`(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})`)
 
-// extractDatePart 从任意日期时间字符串中提取 YYYY-MM-DD 部分。
+// extractDatePart extracts and normalizes a YYYY-MM-DD date from a date or
+// datetime string ("2026/1/2 08:00" → "2026-01-02"). It returns "" when no
+// date-like substring exists; callers must still validate the calendar date.
 func extractDatePart(s string) string {
-	if m := reDateOnly.FindString(s); m != "" {
-		return m
+	m := reDateOnly.FindStringSubmatch(strings.TrimSpace(s))
+	if m == nil {
+		return ""
 	}
-	return s
+	month := m[2]
+	if len(month) == 1 {
+		month = "0" + month
+	}
+	day := m[3]
+	if len(day) == 1 {
+		day = "0" + day
+	}
+	return m[1] + "-" + month + "-" + day
 }
 
-// addImportError appends a formatted error to the result's error list and increments the failure counter.
-// Used by both batch_import.go and batch_import_imaging.go to reduce repeated error-handling boilerplate.
+// addImportError appends a formatted error to the result's error list and
+// increments the failure counter.
 func addImportError(result *ImportResult, fileName, msg string) {
 	result.FailCount++
 	result.Errors = append(result.Errors, fmt.Sprintf("%s: %s", fileName, msg))

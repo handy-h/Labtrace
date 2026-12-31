@@ -8,11 +8,11 @@ import (
 // ColumnMappingConfig is the user-defined column mapping for a lab report.
 // Saved as JSON in lab_reports.column_mapping_json.
 type ColumnMappingConfig struct {
-	TableRegion  TableRegion `json:"table_region"`
-	HeaderRowY   int         `json:"header_row_y"`    // center-Y of first header row in OCR coords
-	HeaderRowYs  []int       `json:"header_row_ys"`   // Y coords of all header rows (multi-group support)
-	Columns      []ColumnDef `json:"columns"`
-	SampleDate   string      `json:"sample_date,omitempty"`
+	TableRegion TableRegion `json:"table_region"`
+	HeaderRowY  int         `json:"header_row_y"`  // center-Y of first header row in OCR coords
+	HeaderRowYs []int       `json:"header_row_ys"` // Y coords of all header rows (multi-group support)
+	Columns     []ColumnDef `json:"columns"`
+	SampleDate  string      `json:"sample_date,omitempty"`
 }
 
 // TableRegion is a rectangular selection in OCR coordinate space.
@@ -47,30 +47,27 @@ func AutoDetectTableRegion(blocks []OCRResult) TableRegion {
 		return TableRegion{Page: -1}
 	}
 
-	// Detect coordinate format from first block
-	newFormat := blocks[0].HasPosition
-
-	// Helper: compute block edges based on coordinate format
+	// 逐块按各自坐标格式换算（此前只看第一个块，混合格式整体错位）
 	getX1 := func(b OCRResult) int {
-		if newFormat {
+		if b.HasPosition {
 			return b.Left
 		}
 		return b.Left - b.Width/2
 	}
 	getY1 := func(b OCRResult) int {
-		if newFormat {
+		if b.HasPosition {
 			return b.Top
 		}
 		return b.Top - b.Height/2
 	}
 	getX2 := func(b OCRResult) int {
-		if newFormat {
+		if b.HasPosition {
 			return b.Left + b.Width
 		}
 		return b.Left + b.Width/2
 	}
 	getY2 := func(b OCRResult) int {
-		if newFormat {
+		if b.HasPosition {
 			return b.Top + b.Height
 		}
 		return b.Top + b.Height/2
@@ -150,12 +147,18 @@ func ParseLabResultsWithMapping(blocks []OCRResult, cfg ColumnMappingConfig) []P
 	if len(headerYs) == 0 && cfg.HeaderRowY != 0 {
 		headerYs = []int{cfg.HeaderRowY}
 	}
-	const headerTolerance = 15
 	var dataBlocks []OCRResult
 	for _, b := range filtered {
 		isHeader := false
+		// HeaderRowY 是中心 Y；块也取中心 Y 比较（此前拿 Top 比中心，
+		// 新旧坐标语义不一致）。容差随块高自适应。
+		centerY := blockCenterY(b)
+		tolerance := 15
+		if b.Height/2 > tolerance {
+			tolerance = b.Height / 2
+		}
 		for _, hy := range headerYs {
-			if absInt(b.Top-hy) <= headerTolerance {
+			if absInt(centerY-hy) <= tolerance {
 				isHeader = true
 				break
 			}
@@ -200,15 +203,15 @@ func ParseLabResultsWithMapping(blocks []OCRResult, cfg ColumnMappingConfig) []P
 
 		// Group blocks by their column group assignment
 		type groupTexts struct {
-			colTexts map[string]string
-			bboxStr  string
-			topConf  float64
+			colTexts  map[string]string
+			bboxStr   string
+			nameConf  float64
+			valueConf float64
 		}
 		groupMap := make(map[int]*groupTexts)
 
 		for _, b := range rowBlocks {
-			blockCenterX := b.Left + b.Width/2
-			col := findColumnByX(blockCenterX, activeCols)
+			col := findColumnByX(blockCenterX(b), activeCols)
 			if col == nil {
 				continue
 			}
@@ -224,11 +227,16 @@ func ParseLabResultsWithMapping(blocks []OCRResult, cfg ColumnMappingConfig) []P
 			} else {
 				gt.colTexts[col.MappedField] = b.Text
 			}
-			if gt.bboxStr == "" {
-				gt.bboxStr = bboxJSON(b.Left, b.Top, b.Width, b.Height, b.PageIndex)
+			// bbox 取名称块；置信度取名称/数值块的较小者，
+			// 不再取全行最大值掩盖低置信块。
+			if col.MappedField == "name" {
+				if gt.bboxStr == "" {
+					gt.bboxStr = bboxJSON(b.Left, b.Top, b.Width, b.Height, b.PageIndex)
+				}
+				gt.nameConf = minKnownConf(gt.nameConf, b.Confidence)
 			}
-			if b.Confidence > gt.topConf {
-				gt.topConf = b.Confidence
+			if col.MappedField == "value" {
+				gt.valueConf = minKnownConf(gt.valueConf, b.Confidence)
 			}
 		}
 
@@ -253,7 +261,7 @@ func ParseLabResultsWithMapping(blocks []OCRResult, cfg ColumnMappingConfig) []P
 					Unit:       gt.colTexts["unit"],
 					Range:      gt.colTexts["range"],
 					Category:   gt.colTexts["category"],
-					Confidence: int(gt.topConf),
+					Confidence: int(minKnownConf(gt.nameConf, gt.valueConf)),
 					BBox:       gt.bboxStr,
 					RowText:    gt.colTexts["notes"],
 				},
@@ -292,7 +300,6 @@ func ParseLabResultsWithMapping(blocks []OCRResult, cfg ColumnMappingConfig) []P
 //   - New format (HasPosition=true): Left/Top = top-left corner
 //   - Legacy format (HasPosition=false): Left/Top = center, apply center→edge compensation
 func filterByRegion(blocks []OCRResult, r TableRegion) []OCRResult {
-	newFormat := len(blocks) > 0 && blocks[0].HasPosition
 	var out []OCRResult
 	rx2 := r.X + r.W
 	ry2 := r.Y + r.H
@@ -302,7 +309,7 @@ func filterByRegion(blocks []OCRResult, r TableRegion) []OCRResult {
 		}
 		// Compute block bounding box edges
 		var bx1, by1, bx2, by2 int
-		if newFormat {
+		if b.HasPosition {
 			bx1 = b.Left
 			by1 = b.Top
 			bx2 = b.Left + b.Width
@@ -322,8 +329,9 @@ func filterByRegion(blocks []OCRResult, r TableRegion) []OCRResult {
 	return out
 }
 
-// findColumnByX returns the ColumnDef whose X range contains the given X coordinate.
-// Falls back to the nearest column by center distance if no exact match.
+// findColumnByX 返回 X 落入其范围的列；允许小容差（列宽 1/4，上限 30px）
+// 内的最近列，超距返回 nil 丢弃——此前无条件塞进最近的列，
+// 页脚/箭头/未映射列文本会污染 value/name。
 func findColumnByX(x int, cols []ColumnDef) *ColumnDef {
 	for i := range cols {
 		if x >= cols[i].XMin && x <= cols[i].XMax {
@@ -333,9 +341,20 @@ func findColumnByX(x int, cols []ColumnDef) *ColumnDef {
 	best := -1
 	bestDist := int(^uint(0) >> 1)
 	for i, col := range cols {
-		mid := (col.XMin + col.XMax) / 2
-		d := absInt(x - mid)
-		if d < bestDist {
+		tolerance := (col.XMax - col.XMin) / 4
+		if tolerance > 30 {
+			tolerance = 30
+		}
+		if tolerance < 0 {
+			tolerance = 0
+		}
+		var d int
+		if x < col.XMin {
+			d = col.XMin - x
+		} else {
+			d = x - col.XMax
+		}
+		if d <= tolerance && d < bestDist {
 			bestDist = d
 			best = i
 		}

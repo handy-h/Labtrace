@@ -1,69 +1,109 @@
 // api.js — HTTP 请求封装
+// 契约：HTTP 错误或 code!==0 时抛 Error（message 优先服务端 message）；
+// AbortError 返回 null；写请求 CSRF token 获取失败抛错不静默发送；
+// 403 时清缓存刷新 token 重试一次；upload 同样查 code。
 const API_BASE = "/api/v1";
 
 const api = {
-  // CSRF token 缓存
   _csrfToken: null,
 
-  /**
-   * 获取 CSRF token（从服务端获取并缓存）
-   */
-  async _ensureCSRFToken() {
+  /** 拼 query string：过滤 null/undefined/空字符串，绝不出现 ?null= */
+  _qs(params) {
+    if (!params || typeof params !== "object") return "";
+    const q = new URLSearchParams();
+    Object.keys(params).forEach((k) => {
+      const v = params[k];
+      if (v === null || v === undefined || v === "") return;
+      q.append(k, v);
+    });
+    const str = q.toString();
+    return str ? "?" + str : "";
+  },
+
+  async _ensureCSRFToken(signal) {
     if (this._csrfToken) return this._csrfToken;
-    const res = await fetch("/api/csrf-token");
-    if (!res.ok) throw new Error("Failed to get CSRF token");
-    const json = await res.json();
-    this._csrfToken = json.data.token;
-    return this._csrfToken;
+    const res = await fetch("/api/csrf-token", signal ? { signal } : undefined);
+    const json = await this._parse(res);
+    const token = json && json.data && json.data.token;
+    if (!token) throw new Error("获取 CSRF token 失败");
+    this._csrfToken = token;
+    return token;
+  },
+
+  /** 解析响应：HTTP 错误或 code!==0 抛 Error（message 优先服务端 message） */
+  async _parse(res) {
+    const text = await res.text().catch(() => "");
+    let json = null;
+    if (text) { try { json = JSON.parse(text); } catch (e) { /* 非 JSON */ } }
+    if (!res.ok) {
+      const err = new Error((json && json.message) || text || ("HTTP " + res.status));
+      err.status = res.status;
+      throw err;
+    }
+    if (!json || typeof json !== "object") throw new Error("服务端响应格式异常");
+    if (json.code !== 0) {
+      const err = new Error(json.message || ("请求失败 (code=" + json.code + ")"));
+      err.code = json.code;
+      err.status = res.status;
+      throw err;
+    }
+    return json;
   },
 
   async request(method, path, body, signal) {
-    const opts = {
-      method,
-      headers: { "Content-Type": "application/json" },
-    };
-    // 对写操作注入 CSRF token
-    if (method !== "GET" && method !== "HEAD") {
-      try {
-        const token = await this._ensureCSRFToken();
-        opts.headers["X-CSRF-Token"] = token;
-      } catch (e) {
-        // CSRF token 获取失败则跳过（服务端可能禁用了 CSRF）
+    const isWrite = method !== "GET" && method !== "HEAD";
+    const attempt = async () => {
+      const opts = { method, headers: { "Content-Type": "application/json" } };
+      if (isWrite) {
+        // 获取失败直接抛错，绝不无 token 静默发送
+        opts.headers["X-CSRF-Token"] = await this._ensureCSRFToken(signal);
       }
-    }
-    if (body) opts.body = JSON.stringify(body);
-    if (signal) opts.signal = signal;
-    try {
+      if (body !== null && body !== undefined) opts.body = JSON.stringify(body);
+      if (signal) opts.signal = signal;
       const res = await fetch(API_BASE + path, opts);
-      if (!res.ok) {
-        const text = await res.text().catch(() => "");
-        throw new Error(`HTTP ${res.status}: ${text}`);
-      }
-      const json = await res.json();
-      if (json.code !== 0) {
-        console.error("API error:", json.message);
-      }
-      return json;
+      return this._parse(res);
+    };
+    try {
+      return await attempt();
     } catch (e) {
-      if (e.name === "AbortError") return null;
+      if (e && e.name === "AbortError") return null;
+      if (isWrite && e && e.status === 403) {
+        // token 可能过期：清缓存、刷新后重试一次
+        this._csrfToken = null;
+        try {
+          return await attempt();
+        } catch (e2) {
+          if (e2 && e2.name === "AbortError") return null;
+          throw e2;
+        }
+      }
       throw e;
     }
   },
 
-  async upload(path, formData) {
-    const opts = { method: "POST", body: formData, headers: {} };
+  async upload(path, formData, signal) {
+    const attempt = async () => {
+      const opts = { method: "POST", body: formData, headers: {} };
+      opts.headers["X-CSRF-Token"] = await this._ensureCSRFToken(signal);
+      if (signal) opts.signal = signal;
+      const res = await fetch(API_BASE + path, opts);
+      return this._parse(res);
+    };
     try {
-      const token = await this._ensureCSRFToken();
-      opts.headers["X-CSRF-Token"] = token;
+      return await attempt();
     } catch (e) {
-      // CSRF token 获取失败则跳过
+      if (e && e.name === "AbortError") return null;
+      if (e && e.status === 403) {
+        this._csrfToken = null;
+        try {
+          return await attempt();
+        } catch (e2) {
+          if (e2 && e2.name === "AbortError") return null;
+          throw e2;
+        }
+      }
+      throw e;
     }
-    const res = await fetch(API_BASE + path, opts);
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new Error(`HTTP ${res.status}: ${text}`);
-    }
-    return res.json();
   },
 
   get(path, signal) {
@@ -86,10 +126,8 @@ const api = {
 
   // Subjects
   listSubjects(search, signal) {
-    return this.get(
-      "/subjects" + (search ? "?search=" + encodeURIComponent(search) : ""),
-      signal,
-    );
+    const params = (search && typeof search === "object") ? search : { search };
+    return this.get("/subjects" + this._qs(params), signal);
   },
   createSubject(data) {
     return this.post("/subjects", data);
@@ -120,11 +158,8 @@ const api = {
 
   // Test Items
   listTestItems(category, signal) {
-    return this.get(
-      "/test-items" +
-        (category ? "?category=" + encodeURIComponent(category) : ""),
-      signal,
-    );
+    const params = (category && typeof category === "object") ? category : { category };
+    return this.get("/test-items" + this._qs(params), signal);
   },
   createTestItem(data) {
     return this.post("/test-items", data);
@@ -163,9 +198,8 @@ const api = {
 
   // Unit Conversions
   listUnitConversions(itemId) {
-    return this.get(
-      "/unit-conversions" + (itemId ? "?test_item_id=" + itemId : ""),
-    );
+    const params = (itemId && typeof itemId === "object") ? itemId : { test_item_id: itemId };
+    return this.get("/unit-conversions" + this._qs(params));
   },
   createUnitConversion(d) {
     return this.post("/unit-conversions", d);
@@ -193,8 +227,7 @@ const api = {
 
   // Reports
   listReports(params, signal) {
-    const q = new URLSearchParams(params).toString();
-    return this.get("/reports" + (q ? "?" + q : ""), signal);
+    return this.get("/reports" + this._qs(params), signal);
   },
   getReport(id) {
     return this.get("/reports/" + id);
@@ -245,9 +278,8 @@ const api = {
 
   // Hospital Rules
   listHospitalRules(hospitalId) {
-    return this.get(
-      "/hospital-rules" + (hospitalId ? "?hospital_id=" + hospitalId : ""),
-    );
+    const params = (hospitalId && typeof hospitalId === "object") ? hospitalId : { hospital_id: hospitalId };
+    return this.get("/hospital-rules" + this._qs(params));
   },
   createHospitalRule(d) {
     return this.post("/hospital-rules", d);
@@ -261,8 +293,7 @@ const api = {
 
   // Trend
   getTrendData(params, signal) {
-    const q = new URLSearchParams(params).toString();
-    return this.get("/trend/data" + (q ? "?" + q : ""), signal);
+    return this.get("/trend/data" + this._qs(params), signal);
   },
 
   // Dashboard
@@ -270,8 +301,7 @@ const api = {
     return this.get("/dashboard/summary", signal);
   },
   dashboardAnomalies(params, signal) {
-    const q = new URLSearchParams(params).toString();
-    return this.get("/dashboard/anomalies" + (q ? "?" + q : ""), signal);
+    return this.get("/dashboard/anomalies" + this._qs(params), signal);
   },
 
   // Backups
@@ -295,8 +325,7 @@ const api = {
 
   // Audit Logs
   listAuditLogs(params, signal) {
-    const q = new URLSearchParams(params).toString();
-    return this.get("/audit-logs" + (q ? "?" + q : ""), signal);
+    return this.get("/audit-logs" + this._qs(params), signal);
   },
 
   // Imaging Reports
@@ -310,8 +339,7 @@ const api = {
     return this.upload("/imaging/upload", formData);
   },
   listImagingReports(params, signal) {
-    const q = new URLSearchParams(params).toString();
-    return this.get("/imaging-reports" + (q ? "?" + q : ""), signal);
+    return this.get("/imaging-reports" + this._qs(params), signal);
   },
   getImagingReport(id) {
     return this.get("/imaging-reports/" + id);
@@ -327,6 +355,9 @@ const api = {
   },
   importImagingReport(id) {
     return this.post("/imaging-reports/" + id + "/import");
+  },
+  confirmImagingReport(id) {
+    return this.post("/imaging-reports/" + id + "/confirm");
   },
   reOCRImaging(id) {
     return this.post("/imaging-reports/" + id + "/re-ocr")

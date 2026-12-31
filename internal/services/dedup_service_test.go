@@ -44,9 +44,7 @@ func TestContentSignatureNormalization(t *testing.T) {
 		t.Fatal("全空白噪声行不应改变指纹（否则重复导入会漏拦）")
 	}
 
-	// 2) 名称内部空格 / 单位大小写差异 → 指纹一致
-	//    注意：归一化只做「去空白 + 转小写」，不做希腊字母与拉丁字母互转
-	//    （μ vs u 字形相似但语义不同，强行等价有误拦风险）。
+	// 2) 名称内部空格 / 单位大小写差异 → 指纹一致；μ 与 u 等价
 	variant := []ItemSignature{
 		{Name: "肌 酐", Value: "99", Unit: "μMOL/L"},
 		{Name: "尿素", Value: "5.30", Unit: "MMOL/L"},
@@ -55,12 +53,20 @@ func TestContentSignatureNormalization(t *testing.T) {
 		t.Fatal("名称空格与单位大小写差异不应改变指纹")
 	}
 
-	// 3) 数值的等价写法**不**做归一化：1.5 与 1.50 视为不同，
-	//    避免把用户手工修正过的值误判为重复报告。
+	// 3) 数值等价写法做归一化：1.5 与 1.50 视为相同（审查修复，
+	//    此前同一报告两种写法会漏拦）；删失值与精确值仍不同。
 	x := []ItemSignature{{Name: "钾", Value: "1.5", Unit: "mmol/L"}}
 	y := []ItemSignature{{Name: "钾", Value: "1.50", Unit: "mmol/L"}}
-	if ContentSignature(x) == ContentSignature(y) {
-		t.Fatal("数值等价写法不应被归一化（否则会误拦用户修正过的报告）")
+	if ContentSignature(x) != ContentSignature(y) {
+		t.Fatal("数值等价写法应被归一化")
+	}
+	z := []ItemSignature{{Name: "钾", Value: "<1.5", Unit: "mmol/L"}}
+	if ContentSignature(x) == ContentSignature(z) {
+		t.Fatal("删失值与精确值不应等价")
+	}
+	// 空集合指纹为空，不互相误判
+	if ContentSignature(nil) != "" || ContentSignature([]ItemSignature{{Name: " ", Value: "", Unit: ""}}) != "" {
+		t.Fatal("空条目集合指纹应为空字符串")
 	}
 }
 

@@ -3,6 +3,9 @@ const ReportsView = Vue.defineComponent({
   template: `
   <div class="page">
     <h1 class="page-title">报告单管理</h1>
+    <div v-if="error" role="alert" class="error-banner" style="margin: 0 0 1rem">{{error}}
+      <button type="button" class="btn-ghost" @click="loadReports">重试</button>
+    </div>
 
     <!-- 报告类型切换 -->
     <div class="card">
@@ -54,7 +57,7 @@ const ReportsView = Vue.defineComponent({
     <!-- 检验报告列表 -->
     <div v-if="reportType === 'lab'" class="card" style="margin-top: var(--card-gap)">
       <h2 class="page-subtitle">检验报告列表</h2>
-      <data-table :columns="labReportColumns" :data="labReports" empty-text="暂无检验报告">
+      <data-table :columns="labReportColumns" :data="labReports" :highlight-id="highlightId" :empty-text="error ? '加载失败' : '暂无检验报告'">
         <template #cell-subject_name="{ row }">
           <span v-if="row.subject_name">{{ row.subject_name }}</span>
           <span v-else style="color: var(--color-text-muted)">—</span>
@@ -81,8 +84,7 @@ const ReportsView = Vue.defineComponent({
       <h2 class="page-subtitle">影像报告列表</h2>
       <data-table :columns="imagingReportColumns" :data="imagingReports" empty-text="暂无影像报告"
         :sort-field="imagingSort.field" :sort-order="imagingSort.order"
-        @update:sort-field="imagingSort.field = $event; loadImagingReports()"
-        @update:sort-order="imagingSort.order = $event; loadImagingReports()">
+        @sort="onImagingSort">
         <template #cell-subject_name="{ row }">
           <span v-if="row.subject_name">{{ row.subject_name }}</span>
           <span v-else style="color: var(--color-text-muted)">—</span>
@@ -122,7 +124,7 @@ const ReportsView = Vue.defineComponent({
           </div>
         </div>
 
-        <div class="flex-1 flex overflow-hidden min-h-0">
+        <div class="flex-1 flex overflow-hidden min-h-0 split-pane">
           <div class="relative overflow-auto" style="width: 45%" ref="labImageContainer">
             <img 
               :src="labReportImageUrl" 
@@ -184,7 +186,7 @@ const ReportsView = Vue.defineComponent({
           </div>
         </div>
 
-        <div class="flex-1 flex overflow-hidden min-h-0">
+        <div class="flex-1 flex overflow-hidden min-h-0 split-pane">
           <div class="relative overflow-auto" style="width: 55%; background: #1a1a2e" ref="imagingContainer">
             <img 
               :src="imagingImageUrl" 
@@ -235,6 +237,11 @@ const ReportsView = Vue.defineComponent({
     const imagingReports = Vue.ref([]);
     const imagingSort = Vue.ref({ field: '', order: '' });
     const _ctrl = new AbortController();
+    const error = Vue.ref('');
+    const highlightId = Vue.ref(null);
+    const viewing = Vue.ref(false);
+    let labSeq = 0, imagingSeq = 0;
+    function fail(prefix, e) { if (e) error.value = prefix + '：' + (e.message || '未知错误'); }
     const filters = Vue.ref({
       subject_id: '',
       hospital_id: '',
@@ -305,21 +312,6 @@ const ReportsView = Vue.defineComponent({
       return map[status] || '';
     }
 
-    function confClass(confidence) {
-      if (confidence >= 90) return '';
-      if (confidence >= 70) return 'text-orange-500';
-      return 'text-red-500';
-    }
-
-    function flagBadge(flag) {
-      if (!flag || flag === 'normal') return '<span style="color: #16a34a; font-weight: bold">正常</span>';
-      if (flag === 'H' || flag === 'h') return '<span style="color: var(--color-danger); font-weight: bold">偏高</span>';
-      if (flag === 'L' || flag === 'l') return '<span style="color: #2563eb; font-weight: bold">偏低</span>';
-      if (flag === '阳性') return '<span style="color: var(--color-danger); font-weight: bold">阳性</span>';
-      if (flag === '阴性') return '<span style="color: #2563eb; font-weight: bold">阴性</span>';
-      return `<span style="font-weight: bold">${escapeHtml(flag)}</span>`;
-    }
-
     function getImagingTypeName(code) {
       const type = imagingTypes.value.find(t => t.code === code);
       return type ? type.name : code;
@@ -338,21 +330,34 @@ const ReportsView = Vue.defineComponent({
       }
     }
 
+    function onImagingSort({ field, order }) {
+      imagingSort.value = { field, order };
+      loadImagingReports(); // 只发一次请求
+    }
+
     function loadLabReports() {
-      const params = {};
+      const my = ++labSeq;
+      const params = { page: 1, page_size: 100 };
       if (filters.value.subject_id) params.subject_id = filters.value.subject_id;
       if (filters.value.hospital_id) params.hospital_id = filters.value.hospital_id;
       if (filters.value.ocr_status) params.ocr_status = filters.value.ocr_status;
       if (filters.value.start_date) params.start_date = filters.value.start_date;
       if (filters.value.end_date) params.end_date = filters.value.end_date;
-      
-      api.listReports(params).then(r => {
-        if (r.data) labReports.value = r.data;
+      api.listReports(params, _ctrl.signal).then(r => {
+        if (!r || my !== labSeq) return;
+        labReports.value = unwrapList(r);
+        error.value = '';
+        if (highlightId.value != null) scrollToHighlighted();
+      }).catch(e => {
+        if (my !== labSeq) return;
+        labReports.value = [];
+        fail('检验报告加载失败', e);
       });
     }
 
     function loadImagingReports() {
-      const params = {};
+      const my = ++imagingSeq;
+      const params = { page: 1, page_size: 100 };
       if (filters.value.subject_id) params.subject_id = filters.value.subject_id;
       if (filters.value.hospital_id) params.hospital_id = filters.value.hospital_id;
       if (filters.value.exam_item_name) params.exam_item_name = filters.value.exam_item_name;
@@ -361,9 +366,14 @@ const ReportsView = Vue.defineComponent({
       if (filters.value.end_date) params.end_date = filters.value.end_date;
       if (imagingSort.value.field) params.sort_by = imagingSort.value.field;
       if (imagingSort.value.order) params.sort_order = imagingSort.value.order;
-      
-      api.listImagingReports(params).then(r => {
-        if (r.data) imagingReports.value = r.data;
+      api.listImagingReports(params, _ctrl.signal).then(r => {
+        if (!r || my !== imagingSeq) return;
+        imagingReports.value = unwrapList(r);
+        error.value = '';
+      }).catch(e => {
+        if (my !== imagingSeq) return;
+        imagingReports.value = [];
+        fail('影像报告加载失败', e);
       });
     }
 
@@ -381,22 +391,30 @@ const ReportsView = Vue.defineComponent({
       loadReports();
     }
 
-    function viewLabReport(id) {
-      api.getReport(id).then(r => {
-        if (r.data) {
+    async function viewLabReport(id) {
+      if (viewing.value) return;
+      viewing.value = true;
+      try {
+        const r = await api.getReport(id);
+        if (r && r.data) {
           selectedLabReport.value = r.data;
           labReportImageUrl.value = api.getReportImage(r.data.id) + '?t=' + Date.now();
         }
-      });
+      } catch (e) { notifyError(e, '报告详情加载失败'); }
+      finally { viewing.value = false; }
     }
 
-    function viewImagingReport(id) {
-      api.getImagingReport(id).then(r => {
-        if (r.data) {
+    async function viewImagingReport(id) {
+      if (viewing.value) return;
+      viewing.value = true;
+      try {
+        const r = await api.getImagingReport(id);
+        if (r && r.data) {
           selectedImagingReport.value = r.data;
           imagingImageUrl.value = api.getImagingReportImage(r.data.id) + '?t=' + Date.now();
         }
-      });
+      } catch (e) { notifyError(e, '影像报告详情加载失败'); }
+      finally { viewing.value = false; }
     }
 
     function closeLabReport() {
@@ -407,14 +425,31 @@ const ReportsView = Vue.defineComponent({
       selectedImagingReport.value = null;
     }
 
+    // 搜索定位：id 可能是报告 id（直接打开详情）或受检者/项目名筛选
+    function applySearchTarget(t) {
+      if (!t || t.view !== 'reports') return;
+      if (t.id != null) {
+        highlightId.value = t.id;
+        reportType.value = 'lab';
+        loadLabReports();
+        viewLabReport(t.id);
+      }
+    }
+    function onSearchTarget(e) { applySearchTarget(e.detail); }
+
     Vue.onMounted(() => {
-      api.listSubjects(null, _ctrl.signal).then(r => { if (r && r.data) subjects.value = r.data; });
-      api.listHospitals(_ctrl.signal).then(r => { if (r && r.data) hospitals.value = r.data; });
-      api.listImagingReportTypes(_ctrl.signal).then(r => { if (r && r.data) imagingTypes.value = r.data; });
-      api.listImagingExamItems(_ctrl.signal).then(r => { if (r && r.data) examItemTypes.value = r.data; });
-      loadReports();
+      window.addEventListener('labtrace:search-target', onSearchTarget);
+      fetchAllList((page, page_size) => api.listSubjects({ page, page_size }, _ctrl.signal)).then(list => { subjects.value = list; }).catch(e => fail('受检者加载失败', e));
+      api.listHospitals(_ctrl.signal).then(r => { if (r) hospitals.value = unwrapList(r); }).catch(e => fail('医院加载失败', e));
+      api.listImagingReportTypes(_ctrl.signal).then(r => { if (r) imagingTypes.value = unwrapList(r); }).catch(e => fail('影像类型加载失败', e));
+      api.listImagingExamItems(_ctrl.signal).then(r => { if (r) examItemTypes.value = unwrapList(r); }).catch(e => fail('影像项目加载失败', e));
+      const t = consumeSearchTarget('reports');
+      if (t) applySearchTarget(t); else loadReports();
     });
-    Vue.onUnmounted(() => _ctrl.abort());
+    Vue.onUnmounted(() => {
+      window.removeEventListener('labtrace:search-target', onSearchTarget);
+      _ctrl.abort();
+    });
 
     Vue.watch(reportType, () => {
       loadReports();
@@ -440,8 +475,11 @@ const ReportsView = Vue.defineComponent({
       imagingReportColumns,
       statusText,
       statusClass,
-      confClass,
-      flagBadge,
+      confClass, // utils 全局
+      flagBadge, // utils 全局
+      error,
+      highlightId,
+      onImagingSort,
       getImagingTypeName,
       subjectName,
       loadReports,

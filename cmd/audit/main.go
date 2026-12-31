@@ -9,7 +9,7 @@
 //	make audit
 //	go run ./cmd/audit -db data/labtrace.db
 //
-// 本工具不写入任何数据（SQLite 以 mode=ro 打开）。
+// 本工具不写入任何数据（SQLite 以 mode=ro 打开，不带 WAL 写模式）。
 package main
 
 import (
@@ -55,7 +55,7 @@ func main() {
 	flag.Parse()
 
 	// 只读打开：审计绝不允许改动生产数据
-	db, err := sql.Open("sqlite3", *dbPath+"?_journal_mode=WAL&mode=ro")
+	db, err := sql.Open("sqlite3", *dbPath+"?mode=ro&_query_only=1")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "打开数据库失败: %v\n", err)
 		os.Exit(2)
@@ -67,26 +67,49 @@ func main() {
 	}
 	database.DB = db
 
+	// queryOrExit 执行查询，失败直接退出 2——此前多处忽略错误，
+	// 查询失败时对 nil rows 调用 Next() 会 panic，或假报「无重名」。
+	queryOrExit := func(query string, args ...interface{}) *sql.Rows {
+		rows, err := db.Query(query, args...)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "查询失败: %s: %v\n", query, err)
+			os.Exit(2)
+		}
+		return rows
+	}
+	scanOrExit := func(rows *sql.Rows, dest ...interface{}) {
+		if err := rows.Scan(dest...); err != nil {
+			fmt.Fprintf(os.Stderr, "扫描结果失败: %v\n", err)
+			os.Exit(2)
+		}
+	}
+	rowsErrOrExit := func(rows *sql.Rows) {
+		if err := rows.Err(); err != nil {
+			fmt.Fprintf(os.Stderr, "读取结果失败: %v\n", err)
+			os.Exit(2)
+		}
+		rows.Close()
+	}
+
 	nameByID := map[int64]string{}
 	idByName := map[string]int64{}
-	rows, err := db.Query(`SELECT id, standard_name FROM test_items ORDER BY id`)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "读取 test_items 失败: %v\n", err)
-		os.Exit(2)
-	}
+	rows := queryOrExit(`SELECT id, standard_name FROM test_items ORDER BY id`)
 	for rows.Next() {
 		var id int64
 		var n string
-		if err := rows.Scan(&id, &n); err == nil {
-			nameByID[id] = n
-			if _, dup := idByName[n]; !dup {
-				idByName[n] = id
-			}
+		scanOrExit(rows, &id, &n)
+		nameByID[id] = n
+		if _, dup := idByName[n]; !dup {
+			idByName[n] = id
 		}
 	}
-	rows.Close()
+	rowsErrOrExit(rows)
 
-	idx := services.LoadTestItemIndex()
+	idx, err := services.LoadTestItemIndexE()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "加载项目索引失败: %v\n", err)
+		os.Exit(2)
+	}
 
 	failCount, warnCount := 0, 0
 	fail := func(format string, a ...interface{}) {
@@ -107,14 +130,14 @@ func main() {
 	fmt.Println("[1] 项目字典完整性")
 
 	dupStd := []string{}
-	r1, _ := db.Query(`SELECT standard_name, COUNT(*) c FROM test_items GROUP BY standard_name HAVING c > 1`)
+	r1 := queryOrExit(`SELECT standard_name, COUNT(*) c FROM test_items GROUP BY standard_name HAVING c > 1`)
 	for r1.Next() {
 		var n string
 		var c int
-		r1.Scan(&n, &c)
+		scanOrExit(r1, &n, &c)
 		dupStd = append(dupStd, fmt.Sprintf("%s×%d", n, c))
 	}
-	r1.Close()
+	rowsErrOrExit(r1)
 	if len(dupStd) > 0 {
 		fail("存在重名标准项目 %d 个：%s", len(dupStd), strings.Join(dupStd, ", "))
 	} else {
@@ -122,14 +145,22 @@ func main() {
 	}
 
 	dupAlias := []string{}
-	r2, _ := db.Query(`SELECT alias_name, COUNT(DISTINCT test_item_id) c FROM test_item_aliases GROUP BY alias_name HAVING c > 1`)
+	// 别名一名多主按医院维度判定：同名别名在不同医院指向不同项目是合法的
+	// 医院专属别名，全局别名（hospital_id IS NULL）单独成组。
+	r2 := queryOrExit(`SELECT alias_name, COALESCE(hospital_id, -1), COUNT(DISTINCT test_item_id) c
+		FROM test_item_aliases GROUP BY alias_name, COALESCE(hospital_id, -1) HAVING c > 1`)
 	for r2.Next() {
 		var n string
+		var hospID int64
 		var c int
-		r2.Scan(&n, &c)
-		dupAlias = append(dupAlias, n)
+		scanOrExit(r2, &n, &hospID, &c)
+		if hospID < 0 {
+			dupAlias = append(dupAlias, n+"(全局)")
+		} else {
+			dupAlias = append(dupAlias, fmt.Sprintf("%s(医院#%d)", n, hospID))
+		}
 	}
-	r2.Close()
+	rowsErrOrExit(r2)
 	if len(dupAlias) > 0 {
 		fail("别名一名多主 %d 个：%s", len(dupAlias), strings.Join(dupAlias, ", "))
 	} else {
@@ -137,13 +168,13 @@ func main() {
 	}
 
 	shadow := []string{}
-	r3, _ := db.Query(`SELECT a.alias_name FROM test_item_aliases a JOIN test_items t ON t.standard_name = a.alias_name WHERE a.test_item_id != t.id`)
+	r3 := queryOrExit(`SELECT a.alias_name FROM test_item_aliases a JOIN test_items t ON t.standard_name = a.alias_name WHERE a.test_item_id != t.id`)
 	for r3.Next() {
 		var n string
-		r3.Scan(&n)
+		scanOrExit(r3, &n)
 		shadow = append(shadow, n)
 	}
-	r3.Close()
+	rowsErrOrExit(r3)
 	if len(shadow) > 0 {
 		fail("别名遮蔽他人标准名 %d 个（精确匹配会先命中标准名，该别名永不生效）：%s", len(shadow), strings.Join(shadow, ", "))
 	} else {
@@ -157,24 +188,19 @@ func main() {
 		name string
 		cur  int64
 	}
-	r4, err := db.Query(`SELECT DISTINCT test_item_name, COALESCE(test_item_id, 0) FROM report_items WHERE test_item_name != ''`)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "读取 report_items 失败: %v\n", err)
-		os.Exit(2)
-	}
+	r4 := queryOrExit(`SELECT DISTINCT test_item_name, COALESCE(test_item_id, 0) FROM report_items WHERE test_item_name != ''`)
 	var pairs []pair
 	seen := map[string]bool{}
 	for r4.Next() {
 		var p pair
-		if err := r4.Scan(&p.name, &p.cur); err == nil {
-			key := fmt.Sprintf("%s\x00%d", p.name, p.cur)
-			if !seen[key] {
-				seen[key] = true
-				pairs = append(pairs, p)
-			}
+		scanOrExit(r4, &p.name, &p.cur)
+		key := fmt.Sprintf("%s\x00%d", p.name, p.cur)
+		if !seen[key] {
+			seen[key] = true
+			pairs = append(pairs, p)
 		}
 	}
-	r4.Close()
+	rowsErrOrExit(r4)
 
 	var nullButMatchable, mappedButRejected, diverged []string
 	for _, p := range pairs {
@@ -224,14 +250,16 @@ func main() {
 	fmt.Println("\n[3] 标本前缀短名陷阱（省略标本字的写法必须走别名，不能靠包含匹配）")
 
 	aliasOwner := map[string]int64{}
-	r5, _ := db.Query(`SELECT alias_name, test_item_id FROM test_item_aliases`)
+	r5 := queryOrExit(`SELECT alias_name, test_item_id FROM test_item_aliases WHERE hospital_id IS NULL ORDER BY id`)
 	for r5.Next() {
 		var a string
 		var t int64
-		r5.Scan(&a, &t)
-		aliasOwner[a] = t
+		scanOrExit(r5, &a, &t)
+		if _, exists := aliasOwner[a]; !exists {
+			aliasOwner[a] = t
+		}
 	}
-	r5.Close()
+	rowsErrOrExit(r5)
 
 	trapCount := 0
 	for _, c := range idx.Candidates {
@@ -259,10 +287,12 @@ func main() {
 	// ── 4. 已知陷阱回归断言 ─────────────────────────────────────────
 	fmt.Println("\n[4] 已知陷阱回归断言")
 
+	skipCount := 0
 	for _, rc := range regressionCases {
 		wantID, exists := idByName[rc.want]
 		if !exists {
-			warn("跳过 %q：目标标准项目 %q 不存在", rc.input, rc.want)
+			skipCount++
+			fmt.Printf("  \033[0;33mSKIP\033[0m %q：目标标准项目 %q 不存在\n", rc.input, rc.want)
 			continue
 		}
 		got := idx.Match(rc.input)
@@ -275,15 +305,22 @@ func main() {
 			continue
 		}
 	}
-	if failCount == 0 {
+	if failCount == 0 && skipCount == 0 {
 		ok("%d 条回归断言全部通过", len(regressionCases))
+	} else if failCount == 0 {
+		warn("回归断言 %d 条通过、%d 条因目标项目不存在跳过（不算全部通过）",
+			len(regressionCases)-skipCount, skipCount)
 	}
 
 	// ── 汇总 ────────────────────────────────────────────────────────
-	fmt.Printf("\n汇总: FAIL=%d  WARN=%d\n", failCount, warnCount)
+	fmt.Printf("\n汇总: FAIL=%d  WARN=%d  SKIP=%d\n", failCount, warnCount, skipCount)
 	if failCount > 0 {
 		fmt.Println("存在必须修复的问题。")
 		os.Exit(1)
+	}
+	if skipCount > 0 {
+		fmt.Println("审计未完全通过：有回归断言被跳过（退出码 3）。")
+		os.Exit(3)
 	}
 	fmt.Println("审计通过。")
 }

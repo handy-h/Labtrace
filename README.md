@@ -13,7 +13,7 @@
 - **计算勾稽校验** — 入库前自动校验（如总蛋白=白蛋白+球蛋白）
 - **影像报告管理** — 上传影像报告图片/PDF，OCR识别，映射向导辅助字段提取
 - **批量导入** — 一次上传多份检验/影像报告，批量OCR识别与入库
-- **数据私有化** — 本地SQLite + AES-256-GCM加密备份
+- **数据私有化** — 本地SQLite存储，默认仅监听本机回环地址；备份为**明文** zip（未加密），需自行妥善保管
 
 ## 技术栈
 
@@ -21,10 +21,10 @@
 |------|------|
 | 后端 | Go 1.25 + Gin v1.12 |
 | 数据库 | SQLite3 (WAL模式) |
-| 前端 | Vue 3 + Tailwind CSS (CDN) |
+| 前端 | Vue 3 + Tailwind CSS（均本地 vendor 文件，无 CDN、无构建步骤） |
 | 图表 | ECharts 5 |
 | OCR | 阿里云OCR统一识别接口 |
-| 加密 | AES-256-GCM |
+| 安全 | 默认绑 127.0.0.1 + CSRF 防护 + 接口限流（无登录认证，见下方安全说明） |
 
 ## 快速开始
 
@@ -37,7 +37,7 @@
 
 ```bash
 cp .env.example .env
-# 编辑 .env，填入 DB_KEY 和阿里云 OCR 凭证
+# 编辑 .env，按需填入阿里云 OCR 凭证（可选）；HOST/PORT 等见 .env.example 注释
 ```
 
 ### 3. 构建与运行
@@ -55,7 +55,11 @@ CGO_ENABLED=1 go build -o labtrace .
 
 > **注意**：Makefile 依赖 bash 等 Linux 工具链，在 Windows 上请使用 PowerShell 脚本 `\labtrace.ps1` 替代。
 
-服务默认监听 `http://localhost:8080`，浏览器打开即可使用。
+服务默认监听 `http://127.0.0.1:8080`（仅本机），浏览器打开即可使用。
+
+> **安全警告**：本应用**没有登录认证**。默认绑回环地址时只有本机能访问；若把 `.env` 中 `HOST` 改为 `0.0.0.0`，局域网内任何设备都能无需认证读写全部医疗数据，除非有反向代理认证/防火墙等外层防护，否则不要改。
+>
+> **部署形态**：不是单文件程序——二进制需与 `web/` 目录、`.env` 放在同一目录下运行（前端静态文件与配置均按相对路径读取），单独拷走二进制无法使用。
 
 ### 4. Makefile 命令
 
@@ -67,7 +71,9 @@ CGO_ENABLED=1 go build -o labtrace .
 | `make stop` | 优雅关闭应用 |
 | `make test` | 运行单元测试 |
 | `make lint` | 代码静态检查（go vet） |
-| `make clean` | 清理临时文件、缓存及二进制文件（保留 data/） |
+| `make clean` | 清理本目录构建产物与日志（保留 data/；运行中拒绝执行） |
+| `make clean-cache` | 清理整个 Go 缓存（影响所有 Go 项目，慎用） |
+| `make audit` | 映射一致性审计（只读，改匹配规则后必跑） |
 | `make rebuild` | 先清理再编译 |
 | `make restart` | 先停止再启动 |
 
@@ -86,7 +92,7 @@ LabTrace/
 │   ├── database/
 │   │   ├── db.go                    # SQLite连接管理
 │   │   ├── migrations.go            # DDL迁移（15张表）
-│   │   └── seed.go                  # 预置数据初始化
+│   │   └── seed.go                  # 空操作：不预置任何数据
 │   ├── models/
 │   │   ├── models.go                # 数据模型定义
 │   │   └── imaging.go               # 影像报告数据模型
@@ -115,7 +121,6 @@ LabTrace/
 │   │   ├── ocr_mapping.go           # OCR字段映射
 │   │   ├── ocr_quota.go             # OCR配额管理
 │   │   ├── imaging_ocr_service.go   # 影像报告OCR处理
-│   │   ├── rule_service.go          # 解析规则匹配
 │   │   ├── unit_service.go          # 单位转换引擎
 │   │   ├── reference_service.go     # 参考区间动态匹配
 │   │   ├── flag_service.go          # 提示符计算
@@ -123,10 +128,13 @@ LabTrace/
 │   │   ├── dict_service.go          # 数据字典映射
 │   │   ├── testitem_service.go      # 检验项目服务（Backfill等）
 │   │   ├── trend_service.go         # 趋势数据聚合
-│   │   ├── backup_service.go        # 加密备份
+│   │   ├── dedup_service.go         # 内容指纹去重
+│   │   ├── vendor_service.go        # 前端 vendor 库校验（本地文件，运行时不下载）
+│   │   ├── backup_service.go        # 明文 zip 备份导出/恢复
 │   │   └── audit_service.go         # 审计日志
-│   └── middleware/cors.go           # CORS中间件
-├── web/                             # 前端（CDN加载Vue3，无需构建）
+│   └── middleware/                  # CORS + CSRF + 限流中间件
+├── web/                             # 前端（本地 vendor 库，无需构建、无 CDN）
+│   ├── vendor/                      # Vue/ECharts/pdf.js/Tailwind 本地文件（已入库）
 │   ├── index.html                   # 入口HTML
 │   ├── css/app.css                  # 全局样式+设计系统
 │   └── js/
@@ -157,10 +165,8 @@ LabTrace/
 │   └── uploads/                     # 上传文件
 ├── docs/                            # 文档
 │   ├── requirements/                # 需求文档+原型图
-│   └── bugfix/                      # 修复记录
-└── example/                         # 示例数据
-    ├── 134954174_2079561093.pdf     # 示例检验报告PDF
-    └── ocr.txt                      # OCR识别结果示例
+│   ├── bugfix/                      # 修复记录
+│   └── code-review/                 # 代码审查与修复记录
 ```
 
 ## API 概览
@@ -178,7 +184,7 @@ LabTrace/
 | 计算规则 | 4 | CRUD |
 | OCR/检验报告 | 12 | 上传/识别/核效/入库/重新OCR/OCR块/映射/图片 |
 | OCR配额 | 2 | 查询/更新当月使用量 |
-| 影像报告 | 15 | 上传/识别/核效/入库/重新OCR/映射/模板 |
+| 影像报告 | 13 | 类型/检查项目/上传/识别/核效/入库/重新OCR/映射 |
 | 批量导入（检验） | 2 | 批量上传/批量确认入库 |
 | 批量导入（影像） | 2 | 批量上传/批量确认入库 |
 | 医院规则 | 4 | CRUD |
@@ -187,6 +193,9 @@ LabTrace/
 | 仪表盘 | 2 | 统计/异常列表 |
 | 备份 | 4 | 导出/导入/列表/删除 |
 | 审计日志 | 1 | 查询 |
+| 健康检查 | 1 | /ping |
+
+合计 `/api/v1` 共 76 个端点；另有 `GET /api/csrf-token` 获取 CSRF token。
 
 ## OCR 配置
 
@@ -198,13 +207,13 @@ ALI_ACCESS_KEY_SECRET=你的AccessKeySecret
 OCR_QUOTA_MONTHLY=500    # 可选，每月OCR调用配额上限
 ```
 
-**OCR配额管理**：系统自动记录每月OCR API调用次数，可在设置页面查看用量并手动校准。
+**OCR配额管理**：系统记录每月OCR API调用次数并按 `OCR_QUOTA_MONTHLY` 上限拦截超额调用，可在设置页面查看用量并手动校准。
 
 参考文档：https://help.aliyun.com/zh/ocr/product-overview/ocr-unified-identification/
 
 ## 界面
 
-8个主要视图：
+主要界面（共 11 个视图组件）：
 1. **仪表盘** — 统计卡片 + 异常筛选 + 结果摘要表
 2. **OCR上传（检验）** — 文件上传 + 沉浸式比对视图（左原图同步滚动+右数据网格）+ 映射向导
 3. **OCR上传（影像）** — 影像报告上传 + OCR识别 + 影像映射向导
@@ -212,7 +221,7 @@ OCR_QUOTA_MONTHLY=500    # 可选，每月OCR调用配额上限
 5. **受检者管理** — 列表 + 详情面板 + 年龄自动计算
 6. **检验项目库** — 标准项目 + 别名映射 + 参考区间 + 单位转换 + 计算规则
 7. **趋势分析** — ECharts折线图 + 动态参考带 + 数据下钻
-8. **设置** — 密钥管理 + 备份恢复 + OCR配额 + 审计日志
+8. **设置** — 备份恢复 + OCR配额 + 审计日志
 
 ## 设计系统
 
@@ -221,9 +230,18 @@ OCR_QUOTA_MONTHLY=500    # 可选，每月OCR调用配额上限
 - 间距/阴影/圆角变量
 - 组件样式复用（数据表格、弹窗、搜索框等）
 
+## 安全与隐私说明
+
+- **无登录认证**：默认只绑 `127.0.0.1`。改 `HOST=0.0.0.0` 前请先看上方安全警告。
+- **备份未加密**：导出的 zip 含完整数据库与上传文件明文，请按医疗数据同等保管，不要随意分享/上传网盘。
+- **密钥不入库**：`.env`、`.codex/config.toml` 等含密钥文件已被 .gitignore 忽略；仓库历史中曾提交过含真实 token 的本地工具配置与未脱敏的修复文档，相关 token 必须在服务端轮换，历史清理由仓库所有者决定。
+- **CI**：`.github/workflows/ci.yml`（go vet/test + JS 语法检查）与 Dependabot 只在 GitHub 生效；本仓库同时推送 Codeup，Codeup 侧无等价流水线，推送前请本地跑 `make lint && make test`。
+
 ## 许可证
 
-本项目采用 MIT 开源协议，版权归属 LabTrace (c) 2025。
+本项目采用 MIT 开源协议，Copyright (c) 2026 handy-h（见 LICENSE）。
+
+第三方前端库（`web/vendor/`，保留各自许可证声明）：Vue 3.5.13（MIT）、Tailwind CSS 3.4.17（MIT）、ECharts 5.6.1（Apache-2.0）、pdf.js 3.11.174（Apache-2.0）。
 
 任何人都可以免费获取本软件及其相关文档文件的副本，并在不受限制的情况下使用、复制、修改、合并、发布、分发、再许可和/或销售本软件的副本，但须满足以下条件：
 

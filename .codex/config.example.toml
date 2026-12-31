@@ -1,0 +1,31 @@
+# Codex / code-context MCP 本地配置示例
+#
+# 用法：复制本文件为同目录下的 config.toml，填入你自己的值。
+# config.toml 含 token，已被 .gitignore 忽略，切勿提交到任何仓库；
+# 也不要把真实 token 写回本示例文件。
+#
+# 注意：仓库历史中曾提交过含真实 token 的 config.toml，
+# 该 token 必须在服务端吊销/轮换，仅删除文件并不能消除历史中的副本。
+
+[mcp_servers.code-context]
+command = "./code-context-mcp"
+args = []
+env = {
+    "OLLAMA_URL" = "http://localhost:11434",
+    "OLLAMA_EMBED_MODEL" = "nomic-embed-text:latest",
+    "EMBEDDING_DIM" = "768",
+    "ZILLIZ_URI" = "https://<your-cluster>.serverless.<region>.cloud.zilliz.com",
+    "ZILLIZ_TOKEN" = "<your-zilliz-token>",
+    "COLLECTION_NAME" = "LabTrace",
+    "AUTO_INDEX" = "true",
+    "PROJECT_PATH" = "/path/to/Labtrace"
+}
+
+[mcp_servers.code-context.tools.code_search]
+approval_mode = "approve"
+
+[mcp_servers.code-context.tools.index_project]
+approval_mode = "approve"
+
+[mcp_servers.code-context.tools.file_context]
+approval_mode = "approve"

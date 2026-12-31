@@ -29,7 +29,7 @@ const BatchImportImagingView = Vue.defineComponent({
       <!-- Step 2: 上传文件 -->
       <div v-if="step === 2">
         <h3 class="page-subtitle">步骤 2: 上传文件</h3>
-        <p class="text-hint mb-4">请上传JSON和报告文件（PDF或图片），文件名将自动匹配</p>
+        <p class="text-hint mb-4">请上传JSON和报告文件（PDF或图片），文件名将自动匹配。上限：最多 50 对、单文件 20MB、总大小 50MB；同名多文件（如 a.pdf 与 a.png 并存）会报冲突，请只保留一个。</p>
         <div class="form-row mb-4">
           <div class="form-group">
             <label class="form-label">JSON文件</label>
@@ -57,7 +57,7 @@ const BatchImportImagingView = Vue.defineComponent({
         </div>
         <div class="flex gap-2">
           <button @click="step = 1" class="btn btn-secondary">上一步</button>
-          <button @click="uploadFiles" class="btn btn-primary" :disabled="!filePairs.length || uploading">
+          <button @click="uploadFiles" class="btn btn-primary" :disabled="!filePairs.length || uploading || !!blockingError">
             {{ uploading ? '上传中...' : '上传文件' }}
           </button>
         </div>
@@ -152,8 +152,11 @@ const BatchImportImagingView = Vue.defineComponent({
         <div v-if="hasEmptyDates" class="mb-3 p-3 bg-yellow-50 border border-yellow-200 rounded text-sm text-yellow-800">
           ⚠️ 有报告未提取到采样日期，请手动填写或查看原始JSON/报告文件确认后再提交。
         </div>
+        <div v-if="hasInvalidDates" class="mb-3 p-3 bg-red-50 border border-red-200 rounded text-sm text-red-800">
+          ⛔ 有报告的采样日期格式无效（见下表红字），请手动改选正确日期后再提交。
+        </div>
         <div class="mb-4">
-          <h4 class="section-title">待导入报告</h4>
+          <h4 class="section-title">待导入报告（共 {{ previewData.length }} 份）</h4>
           <div class="max-h-48 overflow-y-auto border rounded">
             <table class="w-full text-sm">
               <thead class="bg-gray-50 sticky top-0">
@@ -167,8 +170,9 @@ const BatchImportImagingView = Vue.defineComponent({
                 <tr v-for="(r, i) in previewData" :key="i" class="border-t hover:bg-gray-50">
                   <td class="px-3 py-2">{{ r.file_name }}</td>
                   <td class="px-3 py-2">
-                    <input type="date" v-model="r.sample_date" class="form-input" style="width:130px"
-                      :class="!r.sample_date ? 'border-red-400 bg-red-50' : ''" />
+                    <input type="date" v-model="r.sample_date" @change="onDateChange(r)" class="form-input" style="width:130px"
+                      :class="(!r.sample_date || r.sample_date_invalid) ? 'border-red-400 bg-red-50' : ''" />
+                    <div v-if="r.sample_date_invalid" class="text-xs text-red-600">原始日期格式无效：{{ r.sample_date_invalid }}</div>
                   </td>
                   <td class="px-3 py-2 text-center">
                     <div class="flex gap-1 justify-center">
@@ -183,7 +187,7 @@ const BatchImportImagingView = Vue.defineComponent({
         </div>
         <div class="flex gap-2">
           <button @click="step = 3" class="btn btn-secondary">上一步</button>
-          <button @click="confirmImport" class="btn btn-primary" :disabled="importing || hasEmptyDates">
+          <button @click="confirmImport" class="btn btn-primary" :disabled="importing || hasEmptyDates || hasInvalidDates || !previewData.length">
             {{ importing ? '导入中...' : '确认导入' }}
           </button>
         </div>
@@ -229,7 +233,6 @@ const BatchImportImagingView = Vue.defineComponent({
     const hospitals = Vue.ref([]);
     const form = Vue.ref({ subject_id: '', hospital_id: '' });
     const _ctrl = new AbortController();
-
     const jsonFiles = Vue.ref([]);
     const reportFiles = Vue.ref([]);
     const filePairs = Vue.ref([]);
@@ -242,25 +245,233 @@ const BatchImportImagingView = Vue.defineComponent({
     const selectedFileIndex = Vue.ref(0);
     const jsonModalVisible = Vue.ref(false);
     const jsonModalData = Vue.ref(null);
-
     const mappings = Vue.ref({
-      sample_date: '',
-      exam_item_name: '',
-      exam_site: '',
-      exam_description: '',
-      diagnosis_result: '',
-      inspect_no: ''
+      sample_date: '', exam_item_name: '', exam_site: '',
+      exam_description: '', diagnosis_result: '', inspect_no: ''
     });
 
-    const selectedReport = Vue.computed(() => {
-      return previewData.value[selectedFileIndex.value] || null;
-    });
+    // ---- 上限（base64 会把报告文件整体驻留内存并随确认请求发送，故必须封顶）----
+    const MAX_PAIRS = 50;
+    const MAX_SINGLE_BYTES = 20 * 1024 * 1024;
+    const MAX_TOTAL_BYTES = 50 * 1024 * 1024;
+    const fmtMB = (n) => (n / 1024 / 1024).toFixed(1) + "MB";
+    const blockingError = Vue.ref("");
+    let uploadSeq = 0, metaSeq = 0;
+    const objectUrls = new Set();
+    function errMsg(e, fallback) { return (e && e.message) || fallback || "未知错误"; }
+    function normalizeList(r) {
+      if (!r) return null;
+      const d = r.data;
+      if (Array.isArray(d)) return d;
+      if (d && Array.isArray(d.items)) return d.items;
+      if (d && Array.isArray(d.list)) return d.list;
+      return [];
+    }
+    const currentSubjectId = Vue.inject("currentSubjectId", null);
+    if (currentSubjectId) {
+      Vue.watch(currentSubjectId, (id) => { form.value.subject_id = id || ""; }, { immediate: true });
+    }
 
+    // ---- 日期规范化：2026-1-5 -> 2026-01-05；ISO 时间取日期部分；畸形日期拦截 ----
+    function normalizeDate(raw) {
+      if (raw === null || raw === undefined) return { value: "", invalid: false };
+      const s = String(raw).trim();
+      if (!s || s === "null") return { value: "", invalid: false };
+      let m = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T\s].*)?$/);
+      if (!m) m = s.match(/^(\d{4})(\d{2})(\d{2})$/);
+      if (!m) return { value: "", invalid: true };
+      const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+      const dt = new Date(Date.UTC(y, mo - 1, d));
+      if (y < 1900 || y > 2100 || dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) {
+        return { value: "", invalid: true };
+      }
+      return { value: y + "-" + String(mo).padStart(2, "0") + "-" + String(d).padStart(2, "0"), invalid: false };
+    }
+    function applyDate(report, raw) {
+      const n = normalizeDate(raw);
+      report.sample_date = n.value;
+      report.sample_date_invalid = n.invalid ? String(raw) : "";
+      return n;
+    }
+    function onDateChange(report) {
+      report._date_manual = true;   // Step4 手工修正，之后映射改动不再覆盖
+      applyDate(report, report.sample_date);
+    }
+    const hasEmptyDates = Vue.computed(() => previewData.value.some(r => !r.sample_date && !r.sample_date_invalid));
+    const hasInvalidDates = Vue.computed(() => previewData.value.some(r =>
+      !!r.sample_date_invalid || (!!r.sample_date && normalizeDate(r.sample_date).invalid)));
+
+    async function loadMeta() {
+      const seq = ++metaSeq;
+      const failed = [];
+      await Promise.all([
+        ["受检者", api.listSubjects(null, _ctrl.signal), (v) => { subjects.value = v; }],
+        ["医院", api.listHospitals(_ctrl.signal), (v) => { hospitals.value = v; }],
+      ].map(async ([label, promise, apply]) => {
+        try { const r = await promise; if (seq !== metaSeq || !r) return; apply(normalizeList(r)); }
+        catch (e) { failed.push(label + "加载失败：" + errMsg(e)); }
+      }));
+      if (seq === metaSeq && failed.length) alert(failed.join("；"));
+    }
+
+    function acceptFiles(files, label) {
+      let list = Array.from(files || []);
+      const problems = [];
+      if (list.length > MAX_PAIRS) {
+        problems.push(label + "数量 " + list.length + " 超过上限 " + MAX_PAIRS + "，已拒绝多出的 " + (list.length - MAX_PAIRS) + " 个");
+        list = list.slice(0, MAX_PAIRS);
+      }
+      const kept = [];
+      for (const f of list) {
+        if (f.size > MAX_SINGLE_BYTES) problems.push("文件 " + f.name + " 大小 " + fmtMB(f.size) + " 超过单文件上限 " + fmtMB(MAX_SINGLE_BYTES) + "，已拒绝");
+        else kept.push(f);
+      }
+      if (problems.length) alert(problems.join("\n"));
+      return kept;
+    }
+    function onJsonFileChange(e) { jsonFiles.value = acceptFiles(e.target.files, "JSON 文件"); matchFiles(); }
+    function onReportFileChange(e) { reportFiles.value = acceptFiles(e.target.files, "报告文件"); matchFiles(); }
+
+    function matchFiles() {
+      const jsonGroups = {}, fileGroups = {};
+      for (const f of jsonFiles.value) (jsonGroups[getBaseName(f.name)] = jsonGroups[getBaseName(f.name)] || []).push(f);
+      for (const f of reportFiles.value) (fileGroups[getBaseName(f.name)] = fileGroups[getBaseName(f.name)] || []).push(f);
+      const pairs = [], warnings = [], blocking = [];
+      for (const name of new Set([...Object.keys(jsonGroups), ...Object.keys(fileGroups)])) {
+        const jsons = jsonGroups[name] || [], reports = fileGroups[name] || [];
+        if (jsons.length > 1) blocking.push("同名冲突：" + name + " 有多个 JSON 文件（" + jsons.map(f => f.name).join("、") + "），请只保留一个");
+        if (reports.length > 1) blocking.push("同名冲突：" + name + " 有多个报告文件（" + reports.map(f => f.name).join("、") + "），请只保留一个");
+        if (jsons.length === 1 && reports.length === 1) pairs.push({ name, json: jsons[0], reportFile: reports[0] });
+        else if (jsons.length && !reports.length) warnings.push(name + ": 缺少对应的报告文件");
+        else if (reports.length && !jsons.length) warnings.push(name + ": 缺少对应的JSON");
+      }
+      const totalBytes = [...jsonFiles.value, ...reportFiles.value].reduce((sum, f) => sum + f.size, 0);
+      if (totalBytes > MAX_TOTAL_BYTES) blocking.push("文件总大小 " + fmtMB(totalBytes) + " 超过上限 " + fmtMB(MAX_TOTAL_BYTES) + "，请分批导入");
+      if (pairs.length > MAX_PAIRS) blocking.push("配对数量 " + pairs.length + " 超过上限 " + MAX_PAIRS + "，请分批导入");
+      filePairs.value = pairs;
+      blockingError.value = blocking.join("；");
+      uploadErrors.value = [...blocking, ...warnings];
+    }
+    function getBaseName(n) { const idx = n.lastIndexOf('.'); return idx > 0 ? n.substring(0, idx) : n; }
+    function isImageFile(f) { return /\.(png|jpg|jpeg|gif|bmp|webp)$/i.test(f.name); }
+
+    async function readFileAsBase64(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(new Error("读取文件 " + file.name + " 失败"));
+        reader.readAsDataURL(file);
+      });
+    }
+    function formatJSON(data) {
+      const text = JSON.stringify(data, null, 2) || "";
+      const LIMIT = 20000;
+      return text.length > LIMIT ? text.slice(0, LIMIT) + "\n…（预览已截断，共 " + text.length + " 字符）" : text;
+    }
+    function getNestedValue(data, path) {
+      if (!path || !data) return '';
+      let curr = data;
+      for (const p of path.split('.')) {
+        const m = p.match(/^(\w+)\[(\d+)\]$/);
+        if (m) {
+          const arr = curr && typeof curr === 'object' ? curr[m[1]] : null;
+          const index = parseInt(m[2], 10);
+          if (Array.isArray(arr) && index >= 0 && index < arr.length) { curr = arr[index]; continue; }
+          return '';
+        }
+        if (curr && typeof curr === 'object' && p in curr) curr = curr[p];
+        else return '';
+      }
+      return curr !== undefined && curr !== null ? String(curr) : '';
+    }
+
+    function revokeObjectUrls() {
+      for (const url of objectUrls) URL.revokeObjectURL(url);
+      objectUrls.clear();
+    }
+    // 不信任文件自报 MIME：仅按扩展名白名单用安全类型同源打开，其余一律强制下载
+    function viewFile(report) {
+      const entry = fileDataMap.value[report.file_name];
+      const dataUrl = entry && (entry.dataUrl || entry);
+      if (!dataUrl) { alert('文件数据未找到'); return; }
+      const fileName = (entry && entry.name) || report.file_name;
+      const ext = (fileName.split('.').pop() || "").toLowerCase();
+      const SAFE_MIME = { pdf: "application/pdf", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", bmp: "image/bmp" };
+      let bytes;
+      try {
+        const raw = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+        bytes = Uint8Array.from(atob(raw), c => c.charCodeAt(0));
+      } catch (e) { alert("文件数据损坏，无法打开"); return; }
+      const safeType = SAFE_MIME[ext];
+      const blob = new Blob([bytes], { type: safeType || "application/octet-stream" });
+      const url = URL.createObjectURL(blob);
+      objectUrls.add(url);
+      if (safeType) {
+        const win = window.open(url, '_blank', 'noopener');
+        if (!win) alert("浏览器拦截了新窗口，请允许弹窗后重试");
+        setTimeout(() => { URL.revokeObjectURL(url); objectUrls.delete(url); }, 60000);
+      } else {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => { URL.revokeObjectURL(url); objectUrls.delete(url); }, 1000);
+      }
+    }
+    function showJsonModal(report) { jsonModalData.value = report; jsonModalVisible.value = true; }
+    function goToReports() { window.location.hash = 'reports'; }
+
+    // 上传后把服务端预览与本地文件对应起来；日期统一规范化/拦截
+    async function absorbPreview(r, seq) {
+      const results = (r.data && Array.isArray(r.data.results)) ? r.data.results : [];
+      const errors = (r.data && Array.isArray(r.data.errors)) ? r.data.errors : [];
+      previewData.value = results;
+      uploadErrors.value = errors;
+      fileDataMap.value = {};
+      selectedFileIndex.value = 0;
+      for (const report of previewData.value) {
+        const fp = filePairs.value.find(p => p.name === report.file_name);
+        if (fp) fileDataMap.value[report.file_name] = { dataUrl: await readFileAsBase64(fp.reportFile), name: fp.reportFile.name };
+        if (seq !== uploadSeq) return false;
+        report._date_manual = false;
+        const raw = mappings.value.sample_date
+          ? getNestedValue(report.data, mappings.value.sample_date)
+          : (report.sample_date || '');
+        applyDate(report, raw);
+      }
+      return seq === uploadSeq;
+    }
+    function validateBeforeUpload() {
+      if (blockingError.value) { alert(blockingError.value); return false; }
+      if (!filePairs.value.length) { alert("没有配对成功的文件"); return false; }
+      return true;
+    }
+    // 确认前复检日期，返回规范化后的 reports 或 null（已提示）
+    function buildConfirmReports() {
+      const bad = [];
+      for (const r of previewData.value) {
+        const n = normalizeDate(r.sample_date);
+        if (r.sample_date_invalid || n.invalid) bad.push(r.file_name + "（日期格式无效：" + (r.sample_date_invalid || r.sample_date) + "）");
+        else if (!n.value) bad.push(r.file_name + "（缺少采样日期）");
+        else r.sample_date = n.value;
+      }
+      if (bad.length) { alert("以下报告日期有问题，请修正后再导入：\n" + bad.join("\n")); return null; }
+      return previewData.value.map(r => {
+        const entry = fileDataMap.value[r.file_name];
+        return { file_name: r.file_name, data: r.data, pdf_data: entry ? (entry.dataUrl || entry) : undefined, sample_date: r.sample_date };
+      });
+    }
+
+    const selectedReport = Vue.computed(() => previewData.value[selectedFileIndex.value] || null);
     const previewValues = Vue.computed(() => {
       const r = selectedReport.value;
       if (!r || !r.data) return {};
+      const rawDate = getNestedValue(r.data, mappings.value.sample_date);
+      const n = normalizeDate(rawDate);
       return {
-        sample_date: parseDateForInput(getNestedValue(r.data, mappings.value.sample_date)),
+        sample_date: n.invalid ? rawDate + '（日期格式无效）' : n.value,
         exam_item_name: getNestedValue(r.data, mappings.value.exam_item_name),
         exam_site: getNestedValue(r.data, mappings.value.exam_site),
         exam_description: getNestedValue(r.data, mappings.value.exam_description),
@@ -269,207 +480,74 @@ const BatchImportImagingView = Vue.defineComponent({
       };
     });
 
-    // 检查是否有报告缺少采样日期
-    const hasEmptyDates = Vue.computed(() => {
-      return previewData.value.some(r => !r.sample_date);
-    });
-
-    // 监听采样日期映射变化，同步更新所有报告的 sample_date
-    Vue.watch(
-      () => mappings.value.sample_date,
-      (newPath) => {
-        for (const report of previewData.value) {
-          report.sample_date = parseDateForInput(getNestedValue(report.data, newPath)) || '';
-        }
+    // 映射改动只更新未手工修正过日期的报告
+    Vue.watch(() => mappings.value.sample_date, (newPath) => {
+      for (const report of previewData.value) {
+        if (report._date_manual) continue;
+        applyDate(report, getNestedValue(report.data, newPath));
       }
-    );
-
-    Vue.onMounted(() => {
-      api.listSubjects(null, _ctrl.signal).then(r => subjects.value = r && r.data || []);
-      api.listHospitals(_ctrl.signal).then(r => hospitals.value = r && r.data || []);
     });
-
-    function onJsonFileChange(e) {
-      const files = Array.from(e.target.files);
-      jsonFiles.value = files;
-      matchFiles();
-    }
-
-    function onReportFileChange(e) {
-      const files = Array.from(e.target.files);
-      reportFiles.value = files;
-      matchFiles();
-    }
-
-    function matchFiles() {
-      const jsonMap = {};
-      const fileMap = {};
-      for (const f of jsonFiles.value) jsonMap[getBaseName(f.name)] = f;
-      for (const f of reportFiles.value) fileMap[getBaseName(f.name)] = f;
-
-      filePairs.value = [];
-      uploadErrors.value = [];
-      const allNames = new Set([...Object.keys(jsonMap), ...Object.keys(fileMap)]);
-
-      for (const name of allNames) {
-        if (jsonMap[name] && fileMap[name]) {
-          filePairs.value.push({ name, json: jsonMap[name], reportFile: fileMap[name] });
-        } else if (jsonMap[name]) {
-          uploadErrors.value.push(`${name}: 缺少对应的报告文件`);
-        } else {
-          uploadErrors.value.push(`${name}: 缺少对应的JSON`);
-        }
-      }
-    }
-
-    function getBaseName(n) {
-      const idx = n.lastIndexOf('.');
-      return idx > 0 ? n.substring(0, idx) : n;
-    }
-
-    function parseDateForInput(raw) {
-      if (!raw) return '';
-      const datePart = String(raw).split(/\s+/)[0];
-      return datePart.replace(/[\/.]/g, '-');
-    }
-
-    function isImageFile(f) {
-      return /\.(png|jpg|jpeg|gif|bmp|webp)$/i.test(f.name);
-    }
+    Vue.onMounted(loadMeta);
+    Vue.onUnmounted(() => { uploadSeq++; metaSeq++; revokeObjectUrls(); _ctrl.abort(); });
 
     async function uploadFiles() {
+      if (uploading.value || importing.value) return;
+      if (!validateBeforeUpload()) return;
+      const seq = ++uploadSeq;
       uploading.value = true;
       try {
         const fd = new FormData();
         for (const p of filePairs.value) {
           fd.append('json_files', p.json);
-          if (isImageFile(p.reportFile)) {
-            fd.append('image_files', p.reportFile);
-          } else {
-            fd.append('pdf_files', p.reportFile);
-          }
+          fd.append(isImageFile(p.reportFile) ? 'image_files' : 'pdf_files', p.reportFile);
         }
         const r = await api.uploadBatchImagingFiles(fd);
-        if (r.code !== 0) { alert(r.message); return; }
-        previewData.value = r.data.results;
-        uploadErrors.value = r.data.errors;
-
-        for (const report of previewData.value) {
-          const fp = filePairs.value.find(p => p.name === report.file_name);
-          if (fp) fileDataMap.value[report.file_name] = await readFileAsBase64(fp.reportFile);
-          report.sample_date = parseDateForInput(getNestedValue(report.data, mappings.value.sample_date)) || '';
-        }
-
-        step.value = 3;
-      } catch (err) { alert('上传失败: ' + (err.message || err)); }
-      finally { uploading.value = false; }
-    }
-
-    async function readFileAsBase64(file) {
-      return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = reject;
-        reader.readAsDataURL(file);
-      });
-    }
-
-    function formatJSON(data) {
-      return JSON.stringify(data, null, 2);
-    }
-
-    function getNestedValue(data, path) {
-      if (!path || !data) return '';
-      const parts = path.split('.');
-      let curr = data;
-      for (const p of parts) {
-        // 支持数组索引: key[N]
-        const m = p.match(/^(\w+)\[(\d+)\]$/);
-        if (m) {
-          const key = m[1];
-          const index = parseInt(m[2], 10);
-          if (curr && typeof curr === 'object' && key in curr) {
-            const arr = curr[key];
-            if (Array.isArray(arr) && index >= 0 && index < arr.length) {
-              curr = arr[index];
-              continue;
-            }
-          }
-          return '';
-        }
-        if (curr && typeof curr === 'object' && p in curr) curr = curr[p];
-        else return '';
-      }
-      return curr !== undefined ? String(curr) : '';
+        if (seq !== uploadSeq || !r) return;
+        if (r.code !== 0) throw new Error(r.message || "上传失败");
+        if (await absorbPreview(r, seq)) step.value = 3;
+      } catch (err) { if (seq === uploadSeq) alert('上传失败: ' + errMsg(err)); }
+      finally { if (seq === uploadSeq) uploading.value = false; }
     }
 
     async function confirmImport() {
+      if (importing.value || uploading.value) return;
+      const reports = buildConfirmReports();
+      if (!reports) return;
       if (!confirm(`确认导入 ${previewData.value.length} 份影像报告?`)) return;
       importing.value = true;
       try {
-        const reports = previewData.value.map(r => ({
-          file_name: r.file_name,
-          data: r.data,
-          pdf_data: fileDataMap.value[r.file_name],
-          sample_date: r.sample_date || ''
-        }));
-
         const r = await api.confirmBatchImagingImport({
           subject_id: parseInt(form.value.subject_id),
           hospital_id: form.value.hospital_id ? parseInt(form.value.hospital_id) : null,
           mappings: mappings.value,
           reports
         });
-
-        if (r.code !== 0) { alert(r.message); return; }
-        importResult.value = r.data;
+        if (!r) return;
+        if (r.code !== 0) throw new Error(r.message || "导入失败");
+        importResult.value = r.data || { success_count: 0, fail_count: 0 };
         step.value = 5;
-      } catch (err) { alert('导入失败: ' + (err.message || err)); }
+      } catch (err) { alert('导入失败: ' + errMsg(err)); }
       finally { importing.value = false; }
     }
 
     function reset() {
+      uploadSeq++;
+      revokeObjectUrls();
       step.value = 1;
-      form.value = { subject_id: '', hospital_id: '' };
-      jsonFiles.value = [];
-      reportFiles.value = [];
-      filePairs.value = [];
-      uploadErrors.value = [];
-      previewData.value = [];
-      fileDataMap.value = {};
+      form.value = { subject_id: currentSubjectId && currentSubjectId.value ? currentSubjectId.value : '', hospital_id: '' };
+      jsonFiles.value = []; reportFiles.value = []; filePairs.value = [];
+      uploadErrors.value = []; blockingError.value = "";
+      previewData.value = []; fileDataMap.value = {};
       importResult.value = { success_count: 0, fail_count: 0 };
       selectedFileIndex.value = 0;
     }
 
-    function goToReports() {
-      window.location.hash = 'reports';
-    }
-
-    function showJsonModal(report) {
-      jsonModalData.value = report;
-      jsonModalVisible.value = true;
-    }
-
-    function viewFile(report) {
-      const dataUrl = fileDataMap.value[report.file_name];
-      if (!dataUrl) { alert('文件数据未找到'); return; }
-      const mime = dataUrl.match(/^data:([^;,]+)/);
-      const mimeType = mime ? mime[1] : 'application/octet-stream';
-      const raw = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
-      const bytes = Uint8Array.from(atob(raw), c => c.charCodeAt(0));
-      const blob = new Blob([bytes], { type: mimeType });
-      const url = URL.createObjectURL(blob);
-      window.open(url, '_blank');
-    }
-
-    Vue.onUnmounted(() => _ctrl.abort());
-
     return {
       step, subjects, hospitals, form,
-      filePairs, uploadErrors, previewData, previewValues, selectedReport,
+      filePairs, uploadErrors, blockingError, previewData, previewValues, selectedReport,
       uploading, importing, importResult, mappings,
-      selectedFileIndex, jsonModalVisible, jsonModalData, hasEmptyDates,
-      onJsonFileChange, onReportFileChange, uploadFiles,
+      selectedFileIndex, jsonModalVisible, jsonModalData, hasEmptyDates, hasInvalidDates,
+      onJsonFileChange, onReportFileChange, uploadFiles, onDateChange,
       confirmImport, reset, goToReports, formatJSON,
       showJsonModal, viewFile
     };

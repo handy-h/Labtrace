@@ -1,18 +1,19 @@
-﻿package handlers
+package handlers
 
 import (
 	"crypto/md5"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
-	"io"
+	"errors"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
+	"labtrace/internal/appconst"
 	"labtrace/internal/config"
 	"labtrace/internal/database"
 	"labtrace/internal/models"
@@ -21,72 +22,143 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+var imagingReportTypes = map[string]bool{
+	"CT": true, "MRI": true, "XRAY": true,
+	"ULTRASOUND": true, "ECG": true, "OTHER": true,
+}
+
 func ListImagingReportTypes(c *gin.Context) {
-	rows, err := database.DB.Query(`SELECT id, code, name, name_en, description, sort_order, created_at FROM imaging_report_types ORDER BY sort_order`)
+	page, pageSize, paginated, ok := parsePagination(c)
+	if !ok {
+		return
+	}
+	query := `SELECT id, code, name, COALESCE(name_en,''), COALESCE(description,''), sort_order, created_at FROM imaging_report_types ORDER BY sort_order`
+	args := []interface{}{}
+
+	total, err := listTotal(query, args)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.Error(sanitizeError(err)))
+		serverError(c, err)
+		return
+	}
+	query, args = applyPagination(c, query, args, page, pageSize, paginated, total)
+
+	rows, err := database.DB.Query(query, args...)
+	if err != nil {
+		serverError(c, err)
 		return
 	}
 	defer rows.Close()
 
-	var types []models.ImagingReportType
+	types := []models.ImagingReportType{}
 	for rows.Next() {
 		var t models.ImagingReportType
 		if err := rows.Scan(&t.ID, &t.Code, &t.Name, &t.NameEn, &t.Description, &t.SortOrder, &t.CreatedAt); err != nil {
-			continue
+			serverError(c, err)
+			return
 		}
 		types = append(types, t)
 	}
-	if types == nil {
-		types = []models.ImagingReportType{}
+	if err := rows.Err(); err != nil {
+		serverError(c, err)
+		return
 	}
-	c.JSON(http.StatusOK, models.Success(types))
+	respondList(c, types, total, page, pageSize, paginated)
 }
 
 func UploadImagingReport(c *gin.Context) {
 	file, header, err := c.Request.FormFile("file")
 	if err != nil {
-		c.JSON(http.StatusBadRequest, models.Error("文件上传失败: "+err.Error()))
+		badRequest(c, "文件上传失败")
 		return
 	}
 	defer file.Close()
+	defer cleanupMultipart(c)
 
-	fileBytes, err := io.ReadAll(file)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.Error("读取文件失败"))
+	if header.Size <= 0 || header.Size > appconst.MaxUploadSize {
+		badRequest(c, "文件大小无效或超过上限")
 		return
+	}
+	if err := validateUploadFileType(header.Filename, header.Header.Get("Content-Type")); err != nil {
+		badRequest(c, err.Error())
+		return
+	}
+
+	subjectID, err := strconv.ParseInt(c.PostForm("subject_id"), 10, 64)
+	if err != nil || subjectID <= 0 {
+		badRequest(c, "subject_id 无效")
+		return
+	}
+	var hospitalID int64
+	if s := c.PostForm("hospital_id"); s != "" {
+		hospitalID, err = strconv.ParseInt(s, 10, 64)
+		if err != nil || hospitalID < 0 {
+			badRequest(c, "hospital_id 无效")
+			return
+		}
+	}
+	sampleDate := c.PostForm("sample_date")
+	if sampleDate != "" && !isValidDate(sampleDate) {
+		badRequest(c, "sample_date 必须为有效的 YYYY-MM-DD 日期")
+		return
+	}
+	reportType := c.PostForm("report_type")
+	if reportType == "" {
+		reportType = "OTHER"
+	}
+	if !imagingReportTypes[reportType] {
+		badRequest(c, "report_type 无效")
+		return
+	}
+	if exists, err := subjectExists(subjectID); err != nil {
+		serverError(c, err)
+		return
+	} else if !exists {
+		badRequest(c, "指定的受检者不存在")
+		return
+	}
+	if hospitalID > 0 {
+		if exists, err := hospitalExists(hospitalID); err != nil {
+			serverError(c, err)
+			return
+		} else if !exists {
+			badRequest(c, "指定的医院不存在")
+			return
+		}
+	}
+	if !checkOCRQuotaAvailable(c) {
+		return
+	}
+
+	fileBytes, err := readLimited(file, appconst.MaxUploadSize)
+	if err != nil {
+		badRequest(c, "读取文件失败或文件超过大小上限")
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(header.Filename))
+	if err := validateFileMagicBytes(fileBytes, ext); err != nil {
+		badRequest(c, err.Error())
+		return
+	}
+	if ext == ".jpeg" {
+		ext = ".jpg"
 	}
 
 	hash := md5.Sum(fileBytes)
 	fileMD5 := hex.EncodeToString(hash[:])
 
-	var count int
-	database.DB.QueryRow(`SELECT COUNT(*) FROM imaging_reports WHERE file_md5 = ?`, fileMD5).Scan(&count)
-	if count > 0 {
-		c.JSON(http.StatusConflict, models.Error("该文件已入库，禁止重复录入"))
+	if !handleDuplicateMD5(c, imagingReportsTable, fileMD5, subjectID) {
 		return
 	}
 
 	cfg, err := config.Load()
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.Error("配置加载失败"))
+		serverError(c, err)
 		return
 	}
-	uploadDir := cfg.UploadDir
-	os.MkdirAll(uploadDir, 0755)
-
-	filePath := filepath.Join(uploadDir, fmt.Sprintf("%s_%s", fileMD5[:12], header.Filename))
-	if err := os.WriteFile(filePath, fileBytes, 0644); err != nil {
-		c.JSON(http.StatusInternalServerError, models.Error("保存文件失败"))
+	filePath, err := saveUploadFile(cfg.UploadDir, fileMD5, ext, fileBytes)
+	if err != nil {
+		serverError(c, err)
 		return
-	}
-
-	subjectID, _ := strconv.ParseInt(c.PostForm("subject_id"), 10, 64)
-	hospitalID, _ := strconv.ParseInt(c.PostForm("hospital_id"), 10, 64)
-	sampleDate := c.PostForm("sample_date")
-	reportType := c.PostForm("report_type")
-	if reportType == "" {
-		reportType = "OTHER"
 	}
 
 	var hospID interface{} = nil
@@ -99,62 +171,20 @@ func UploadImagingReport(c *gin.Context) {
 		subjectID, hospID, reportType, sampleDate, filePath, fileMD5,
 	)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.Error(sanitizeError(err)))
+		removeUploadFile(filePath)
+		serverError(c, err)
 		return
 	}
 	reportID, _ := result.LastInsertId()
 
-	OCRWaitGroup.Add(1)
+	if !BeginOCRTask() {
+		_, _ = database.DB.Exec(`UPDATE imaging_reports SET ocr_status = 'failed' WHERE id = ?`, reportID)
+		c.JSON(http.StatusServiceUnavailable, models.Error("服务正在关停，请稍后再试"))
+		return
+	}
 	go func() {
-		defer OCRWaitGroup.Done()
-		ocrResults, err := services.Recognize(fileBytes, cfg)
-
-		apiSuccess := err == nil
-		if quotaErr := services.RecordOCRCall(apiSuccess); quotaErr != nil {
-			log.Printf("[imaging] record quota: %v", quotaErr)
-		}
-
-		if err != nil {
-			if _, dbErr := database.DB.Exec(`UPDATE imaging_reports SET ocr_status = 'failed' WHERE id = ?`, reportID); dbErr != nil {
-				log.Printf("[imaging] 更新报告状态失败: reportID=%d err=%v", reportID, dbErr)
-			}
-			services.LogAction("imaging_ocr_failed", "影像OCR失败", "imaging_report", reportID, gin.H{"error": err.Error()})
-			return
-		}
-
-		ocrJSON, err := json.Marshal(ocrResults)
-		if err != nil {
-			log.Printf("[imaging] 序列化OCR结果失败: reportID=%d err=%v", reportID, err)
-		} else if _, dbErr := database.DB.Exec(`UPDATE imaging_reports SET ocr_raw_json = ? WHERE id = ?`, string(ocrJSON), reportID); dbErr != nil {
-			log.Printf("[imaging] 存储OCR原始数据失败: reportID=%d err=%v", reportID, dbErr)
-		}
-
-		if len(ocrResults) == 0 {
-			log.Printf("[imaging] OCR returned zero results for report %d", reportID)
-			if _, dbErr := database.DB.Exec(`UPDATE imaging_reports SET ocr_status = 'failed' WHERE id = ?`, reportID); dbErr != nil {
-				log.Printf("[imaging] 更新报告状态失败: reportID=%d err=%v", reportID, dbErr)
-			}
-			return
-		}
-
-		parsed := services.ParseImagingReport(ocrResults)
-
-		examSite := parsed.ExamSite
-		examDesc := parsed.ExamDescription
-		diagnosis := parsed.DiagnosisResult
-		examItemName := parsed.ExamItemName
-		inspectNo := parsed.InspectNo
-		sampleDate := parsed.SampleDate
-
-		if _, dbErr := database.DB.Exec(
-			`UPDATE imaging_reports SET exam_item_name=?, inspect_no=?, sample_date=COALESCE(NULLIF(?, ''), sample_date), exam_site=?, exam_description=?, diagnosis_result=?, ocr_status='review' WHERE id = ?`,
-			examItemName, inspectNo, sampleDate, examSite, examDesc, diagnosis, reportID,
-		); dbErr != nil {
-			log.Printf("[imaging] 更新影像报告数据失败: reportID=%d err=%v", reportID, dbErr)
-		}
-
-		log.Printf("[imaging] 完成: reportID=%d", reportID)
-		services.LogAction("imaging_upload", "影像上传", "imaging_report", reportID, nil)
+		defer EndOCRTask()
+		runImagingOCR(reportID, fileBytes, cfg, true)
 	}()
 
 	c.JSON(http.StatusCreated, models.Success(models.ImagingUploadResponse{
@@ -164,31 +194,139 @@ func UploadImagingReport(c *gin.Context) {
 	}))
 }
 
-func ListImagingExamItems(c *gin.Context) {
-	rows, err := database.DB.Query(`SELECT DISTINCT exam_item_name FROM imaging_reports WHERE exam_item_name != '' ORDER BY exam_item_name`)
+// runImagingOCR recognizes an imaging report and writes parsed fields back
+// only while the report is still processing. When keepSampleDate is true
+// an OCR-extracted date does not overwrite a user-supplied one.
+func runImagingOCR(reportID int64, fileBytes []byte, cfg *config.Config, keepSampleDate bool) {
+	fail := func(reason string) {
+		if _, err := database.DB.Exec(
+			`UPDATE imaging_reports SET ocr_status = 'failed', updated_at = datetime('now')
+			 WHERE id = ? AND ocr_status = 'processing'`, reportID,
+		); err != nil {
+			log.Printf("[imaging] 更新状态失败: reportID=%d err=%v", reportID, err)
+		}
+		services.LogAction("imaging_ocr_failed", "影像OCR失败", "imaging_report", reportID, gin.H{"error": reason})
+	}
+
+	AcquireOCRSlot(0)
+	defer ReleaseOCRSlot()
+
+	reserved, err := reserveOCRQuota()
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.Error(sanitizeError(err)))
+		log.Printf("[imaging] 配额预留失败: reportID=%d err=%v", reportID, err)
+		fail("OCR 配额检查失败")
+		return
+	}
+	if !reserved {
+		fail("本月 OCR 配额已用完")
+		return
+	}
+
+	ocrResults, err := services.Recognize(fileBytes, cfg)
+	finishOCRQuota(err == nil)
+	if err != nil {
+		log.Printf("[imaging] 识别失败: reportID=%d err=%v", reportID, err)
+		fail("OCR 识别失败")
+		return
+	}
+	if len(ocrResults) == 0 {
+		fail("OCR 未识别到任何文字内容")
+		return
+	}
+
+	ocrJSON, err := json.Marshal(ocrResults)
+	if err != nil {
+		log.Printf("[imaging] 序列化OCR结果失败: reportID=%d err=%v", reportID, err)
+		fail("OCR 结果序列化失败")
+		return
+	}
+
+	parsed := services.ParseImagingReport(ocrResults)
+	sampleDate := parsed.SampleDate
+	if !isValidDate(sampleDate) {
+		sampleDate = ""
+	}
+
+	// 空解析字段不覆盖已有值；状态条件保证不覆盖用户已确认/删除的报告。
+	_, err = database.DB.Exec(
+		`UPDATE imaging_reports SET
+			exam_item_name = COALESCE(NULLIF(?, ''), exam_item_name),
+			inspect_no = COALESCE(NULLIF(?, ''), inspect_no),
+			sample_date = CASE WHEN ? = 1 AND sample_date != '' THEN sample_date
+			                   ELSE COALESCE(NULLIF(?, ''), sample_date) END,
+			exam_site = COALESCE(NULLIF(?, ''), exam_site),
+			exam_description = COALESCE(NULLIF(?, ''), exam_description),
+			diagnosis_result = COALESCE(NULLIF(?, ''), diagnosis_result),
+			ocr_raw_json = ?, ocr_status = 'review', updated_at = datetime('now')
+		 WHERE id = ? AND ocr_status = 'processing'`,
+		parsed.ExamItemName, parsed.InspectNo,
+		boolToInt(keepSampleDate), sampleDate,
+		parsed.ExamSite, parsed.ExamDescription, parsed.DiagnosisResult,
+		string(ocrJSON), reportID,
+	)
+	if err != nil {
+		log.Printf("[imaging] 更新影像报告失败: reportID=%d err=%v", reportID, err)
+		fail("写入 OCR 结果失败")
+		return
+	}
+
+	services.LogAction("imaging_upload", "影像上传", "imaging_report", reportID, nil)
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func ListImagingExamItems(c *gin.Context) {
+	page, pageSize, paginated, ok := parsePagination(c)
+	if !ok {
+		return
+	}
+	query := `SELECT DISTINCT exam_item_name FROM imaging_reports WHERE exam_item_name != '' ORDER BY exam_item_name`
+	args := []interface{}{}
+
+	total, err := listTotal(query, args)
+	if err != nil {
+		serverError(c, err)
+		return
+	}
+	query, args = applyPagination(c, query, args, page, pageSize, paginated, total)
+
+	rows, err := database.DB.Query(query, args...)
+	if err != nil {
+		serverError(c, err)
 		return
 	}
 	defer rows.Close()
 
-	var items []string
+	items := []string{}
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
-			continue
+			serverError(c, err)
+			return
 		}
 		items = append(items, name)
 	}
-	if items == nil {
-		items = []string{}
+	if err := rows.Err(); err != nil {
+		serverError(c, err)
+		return
 	}
-	c.JSON(http.StatusOK, models.Success(items))
+	respondList(c, items, total, page, pageSize, paginated)
 }
 
 func ListImagingReports(c *gin.Context) {
-	subjectID := c.Query("subject_id")
-	hospitalID := c.Query("hospital_id")
+	subjectID, ok := parseQueryID(c, "subject_id", false)
+	if !ok {
+		return
+	}
+	hospitalID, ok := parseQueryID(c, "hospital_id", false)
+	if !ok {
+		return
+	}
 	reportType := c.Query("report_type")
 	examItemName := c.Query("exam_item_name")
 	ocrStatus := c.Query("ocr_status")
@@ -197,22 +335,46 @@ func ListImagingReports(c *gin.Context) {
 	sortBy := c.Query("sort_by")
 	sortOrder := c.Query("sort_order")
 
-	query := `SELECT ir.id, ir.subject_id, ir.hospital_id, ir.report_type, ir.exam_item_name, ir.inspect_no,
-		ir.sample_date, ir.exam_site, ir.exam_description, ir.diagnosis_result,
-		ir.file_path, ir.file_md5, ir.ocr_status, ir.thumbnail_path, ir.created_at,
+	if reportType != "" && !imagingReportTypes[reportType] {
+		badRequest(c, "report_type 参数无效")
+		return
+	}
+	switch ocrStatus {
+	case "", "pending", "processing", "review", "imported", "failed":
+	default:
+		badRequest(c, "ocr_status 参数无效")
+		return
+	}
+	if startDate != "" && !isValidDate(startDate) {
+		badRequest(c, "start_date 必须为有效的 YYYY-MM-DD 日期")
+		return
+	}
+	if endDate != "" && !isValidDate(endDate) {
+		badRequest(c, "end_date 必须为有效的 YYYY-MM-DD 日期")
+		return
+	}
+	page, pageSize, paginated, ok := parsePagination(c)
+	if !ok {
+		return
+	}
+
+	// 列表不回传 ocr_raw_json 大字段。
+	query := `SELECT ir.id, ir.subject_id, ir.hospital_id, ir.report_type, COALESCE(ir.exam_item_name,''), COALESCE(ir.inspect_no,''),
+		ir.sample_date, COALESCE(ir.exam_site,''), COALESCE(ir.exam_description,''), COALESCE(ir.diagnosis_result,''),
+		ir.file_path, ir.file_md5, ir.ocr_status, COALESCE(ir.thumbnail_path,''), ir.created_at, COALESCE(ir.updated_at,''),
 		COALESCE(h.name, '') as hospital_name,
-		s.name as subject_name
+		COALESCE(s.name,'') as subject_name
 		FROM imaging_reports ir
 		LEFT JOIN hospitals h ON h.id = ir.hospital_id
 		LEFT JOIN subjects s ON s.id = ir.subject_id`
 	args := []interface{}{}
 	conditions := []string{}
 
-	if subjectID != "" {
+	if subjectID > 0 {
 		conditions = append(conditions, "ir.subject_id = ?")
 		args = append(args, subjectID)
 	}
-	if hospitalID != "" {
+	if hospitalID > 0 {
 		conditions = append(conditions, "ir.hospital_id = ?")
 		args = append(args, hospitalID)
 	}
@@ -238,75 +400,92 @@ func ListImagingReports(c *gin.Context) {
 	}
 
 	if len(conditions) > 0 {
-		query += " WHERE " + conditions[0]
-		for i := 1; i < len(conditions); i++ {
-			query += " AND " + conditions[i]
-		}
+		query += " WHERE " + strings.Join(conditions, " AND ")
 	}
 
-	// 排序：白名单校验，防止 SQL 注入
+	// 排序：白名单校验，防止 SQL 注入；非法值直接 400。
 	allowedSort := map[string]bool{
-		"sample_date": true,
+		"sample_date":    true,
 		"exam_item_name": true,
-		"exam_site": true,
-		"ocr_status": true,
+		"exam_site":      true,
+		"ocr_status":     true,
 	}
-	if sortBy != "" && allowedSort[sortBy] {
-		if sortOrder != "asc" && sortOrder != "ASC" {
-			sortOrder = "desc"
+	if sortBy != "" {
+		if !allowedSort[sortBy] {
+			badRequest(c, "sort_by 参数无效")
+			return
+		}
+		switch strings.ToLower(sortOrder) {
+		case "", "desc":
+			sortOrder = "DESC"
+		case "asc":
+			sortOrder = "ASC"
+		default:
+			badRequest(c, "sort_order 参数无效")
+			return
 		}
 		query += " ORDER BY ir." + sortBy + " " + sortOrder
 	} else {
+		if sortOrder != "" && !strings.EqualFold(sortOrder, "asc") && !strings.EqualFold(sortOrder, "desc") {
+			badRequest(c, "sort_order 参数无效")
+			return
+		}
 		query += " ORDER BY ir.sample_date DESC, ir.created_at DESC"
 	}
 
+	total, err := listTotal(query, args)
+	if err != nil {
+		serverError(c, err)
+		return
+	}
+	query, args = applyPagination(c, query, args, page, pageSize, paginated, total)
+
 	rows, err := database.DB.Query(query, args...)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.Error(sanitizeError(err)))
+		serverError(c, err)
 		return
 	}
 	defer rows.Close()
 
-	var reports []models.ImagingReport
+	reports := []models.ImagingReport{}
 	for rows.Next() {
 		var r models.ImagingReport
 		var hospID sql.NullInt64
-		var hospName sql.NullString
 		if err := rows.Scan(
 			&r.ID, &r.SubjectID, &hospID, &r.ReportType, &r.ExamItemName, &r.InspectNo,
 			&r.SampleDate, &r.ExamSite, &r.ExamDescription,
 			&r.DiagnosisResult, &r.FilePath, &r.FileMD5, &r.OCRStatus, &r.ThumbnailPath,
-			&r.CreatedAt, &hospName, &r.SubjectName,
+			&r.CreatedAt, &r.UpdatedAt, &r.HospitalName, &r.SubjectName,
 		); err != nil {
-			log.Printf("[imaging] 扫描影像报告列表失败: err=%v", err)
-			continue
+			serverError(c, err)
+			return
 		}
 		if hospID.Valid {
 			r.HospitalID = &hospID.Int64
 		}
-		if hospName.Valid {
-			r.HospitalName = hospName.String
-		}
 		reports = append(reports, r)
 	}
-	if reports == nil {
-		reports = []models.ImagingReport{}
+	if err := rows.Err(); err != nil {
+		serverError(c, err)
+		return
 	}
-	c.JSON(http.StatusOK, models.Success(reports))
+	respondList(c, reports, total, page, pageSize, paginated)
 }
 
 func GetImagingReport(c *gin.Context) {
-	id := c.Param("id")
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
 
 	var r models.ImagingReport
 	var hospID sql.NullInt64
-	var hospName sql.NullString
 	err := database.DB.QueryRow(
-		`SELECT ir.id, ir.subject_id, ir.hospital_id, ir.report_type, ir.exam_item_name, ir.inspect_no,
-		ir.sample_date, ir.exam_site, ir.exam_description, ir.diagnosis_result,
-		ir.file_path, ir.file_md5, ir.ocr_status, ir.thumbnail_path, ir.created_at, ir.updated_at,
+		`SELECT ir.id, ir.subject_id, ir.hospital_id, ir.report_type, COALESCE(ir.exam_item_name,''), COALESCE(ir.inspect_no,''),
+		ir.sample_date, COALESCE(ir.exam_site,''), COALESCE(ir.exam_description,''), COALESCE(ir.diagnosis_result,''),
+		ir.file_path, ir.file_md5, ir.ocr_status, COALESCE(ir.thumbnail_path,''), ir.created_at, COALESCE(ir.updated_at,''),
 		COALESCE(h.name, '') as hospital_name,
-		s.name as subject_name
+		COALESCE(s.name,'') as subject_name
 		FROM imaging_reports ir
 		LEFT JOIN hospitals h ON h.id = ir.hospital_id
 		LEFT JOIN subjects s ON s.id = ir.subject_id
@@ -315,21 +494,18 @@ func GetImagingReport(c *gin.Context) {
 		&r.ID, &r.SubjectID, &hospID, &r.ReportType, &r.ExamItemName, &r.InspectNo,
 		&r.SampleDate, &r.ExamSite, &r.ExamDescription,
 		&r.DiagnosisResult, &r.FilePath, &r.FileMD5, &r.OCRStatus, &r.ThumbnailPath,
-		&r.CreatedAt, &r.UpdatedAt, &hospName, &r.SubjectName,
+		&r.CreatedAt, &r.UpdatedAt, &r.HospitalName, &r.SubjectName,
 	)
-	if err == sql.ErrNoRows {
-		c.JSON(http.StatusNotFound, models.Error("影像报告未找到"))
+	if errors.Is(err, sql.ErrNoRows) {
+		notFound(c, "影像报告未找到")
 		return
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.Error(sanitizeError(err)))
+		serverError(c, err)
 		return
 	}
 	if hospID.Valid {
 		r.HospitalID = &hospID.Int64
-	}
-	if hospName.Valid {
-		r.HospitalName = hospName.String
 	}
 
 	c.JSON(http.StatusOK, models.Success(r))
@@ -337,12 +513,19 @@ func GetImagingReport(c *gin.Context) {
 
 // GetImagingOCRBlocks returns the raw OCR block data for an imaging report.
 func GetImagingOCRBlocks(c *gin.Context) {
-	id := c.Param("id")
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
 
 	var rawJSON string
-	err := database.DB.QueryRow(`SELECT ocr_raw_json FROM imaging_reports WHERE id = ?`, id).Scan(&rawJSON)
+	err := database.DB.QueryRow(`SELECT COALESCE(ocr_raw_json,'') FROM imaging_reports WHERE id = ?`, id).Scan(&rawJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		notFound(c, "报告未找到")
+		return
+	}
 	if err != nil {
-		c.JSON(http.StatusNotFound, models.Error("报告未找到"))
+		serverError(c, err)
 		return
 	}
 	if rawJSON == "" {
@@ -354,7 +537,7 @@ func GetImagingOCRBlocks(c *gin.Context) {
 
 	var blocks []services.OCRResult
 	if err := json.Unmarshal([]byte(rawJSON), &blocks); err != nil {
-		c.JSON(http.StatusInternalServerError, models.Error("解析OCR数据失败"))
+		serverError(c, err)
 		return
 	}
 
@@ -363,153 +546,174 @@ func GetImagingOCRBlocks(c *gin.Context) {
 	}))
 }
 
-// ApplyImagingMapping applies a user-defined field mapping to an imaging report.
+// ApplyImagingMapping applies a user-defined field mapping to an imaging
+// report. Empty parsed fields never overwrite existing (manual) values,
+// and imported/processing reports are protected.
 func ApplyImagingMapping(c *gin.Context) {
-	id := c.Param("id")
-
-	var cfg models.ImagingMappingConfig
-	if err := c.ShouldBindJSON(&cfg); err != nil {
-		c.JSON(http.StatusBadRequest, models.Error("请求参数错误: "+err.Error()))
+	id, ok := parseIDParam(c, "id")
+	if !ok {
 		return
 	}
 
-	// 获取 OCR 原始数据
+	var cfg models.ImagingMappingConfig
+	if !bindJSON(c, &cfg) {
+		return
+	}
+
+	if _, ok := guardReportState(c, imagingReportsTable, id, "review", "failed", "pending"); !ok {
+		return
+	}
+
 	var rawJSON string
-	err := database.DB.QueryRow(`SELECT ocr_raw_json FROM imaging_reports WHERE id = ?`, id).Scan(&rawJSON)
+	err := database.DB.QueryRow(`SELECT COALESCE(ocr_raw_json,'') FROM imaging_reports WHERE id = ?`, id).Scan(&rawJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		notFound(c, "报告未找到")
+		return
+	}
 	if err != nil {
-		c.JSON(http.StatusNotFound, models.Error("报告未找到"))
+		serverError(c, err)
 		return
 	}
 	if rawJSON == "" {
-		c.JSON(http.StatusBadRequest, models.Error("报告暂无OCR数据"))
+		badRequest(c, "报告暂无OCR数据")
 		return
 	}
 
-	// 解析 OCR 块
 	var blocks []services.OCRResult
 	if err := json.Unmarshal([]byte(rawJSON), &blocks); err != nil {
-		c.JSON(http.StatusInternalServerError, models.Error("解析OCR数据失败"))
+		serverError(c, err)
 		return
 	}
 
-	// 应用映射配置
 	parsed := services.ParseImagingReportWithMapping(blocks, cfg)
+	sampleDate := parsed.SampleDate
+	if !isValidDate(sampleDate) {
+		sampleDate = ""
+	}
 
-	// 更新报告字段
 	cfgJSON, err := json.Marshal(cfg)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.Error("序列化映射配置失败"))
+		serverError(c, err)
 		return
 	}
-	_, err = database.DB.Exec(
-		`UPDATE imaging_reports SET 
-            exam_item_name = ?, inspect_no = ?, sample_date = COALESCE(NULLIF(?, ''), sample_date),
-            exam_site = ?, exam_description = ?, diagnosis_result = ?,
-            mapping_config_json = ?, ocr_status = 'review'
-        WHERE id = ?`,
-		parsed.ExamItemName, parsed.InspectNo, parsed.SampleDate,
+	result, err := database.DB.Exec(
+		`UPDATE imaging_reports SET
+			exam_item_name = COALESCE(NULLIF(?, ''), exam_item_name),
+			inspect_no = COALESCE(NULLIF(?, ''), inspect_no),
+			sample_date = COALESCE(NULLIF(?, ''), sample_date),
+			exam_site = COALESCE(NULLIF(?, ''), exam_site),
+			exam_description = COALESCE(NULLIF(?, ''), exam_description),
+			diagnosis_result = COALESCE(NULLIF(?, ''), diagnosis_result),
+			mapping_config_json = ?, ocr_status = 'review', updated_at = datetime('now')
+		 WHERE id = ? AND ocr_status IN ('review','failed','pending')`,
+		parsed.ExamItemName, parsed.InspectNo, sampleDate,
 		parsed.ExamSite, parsed.ExamDescription, parsed.DiagnosisResult,
-		string(cfgJSON),
-		id,
+		string(cfgJSON), id,
 	)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.Error("更新报告失败"))
+		serverError(c, err)
+		return
+	}
+	if n, _ := result.RowsAffected(); n == 0 {
+		conflict(c, "报告状态已变化，请刷新后重试")
 		return
 	}
 
-	// 返回解析结果
+	services.LogAction("apply_imaging_mapping", "应用影像映射", "imaging_report", id, nil)
 	c.JSON(http.StatusOK, models.Success(parsed))
 }
 
 // GetImagingMappingTemplate returns the imaging mapping template for a hospital.
 func GetImagingMappingTemplate(c *gin.Context) {
-	hospitalID := c.Param("id")
+	hospitalID, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
 
-	var cfgJSON string
-	err := database.DB.QueryRow(
-		`SELECT column_mappings FROM hospital_rules WHERE hospital_id = ? AND rule_type = 'imaging_mapping' ORDER BY updated_at DESC LIMIT 1`,
-		hospitalID,
-	).Scan(&cfgJSON)
-	if err != nil || cfgJSON == "" || cfgJSON == "{}" {
+	cfgJSON, found, err := getMappingTemplate(hospitalID, "imaging_mapping")
+	if err != nil {
+		serverError(c, err)
+		return
+	}
+	if !found || cfgJSON == "" || cfgJSON == "{}" {
 		c.JSON(http.StatusOK, models.Success(nil))
 		return
 	}
 
 	var cfg models.ImagingMappingConfig
 	if err := json.Unmarshal([]byte(cfgJSON), &cfg); err != nil {
-		c.JSON(http.StatusOK, models.Success(nil))
+		serverError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, models.Success(cfg))
 }
 
-// SaveImagingMappingTemplate saves an imaging mapping as a reusable hospital-level template.
+// SaveImagingMappingTemplate saves an imaging mapping as a hospital template.
 func SaveImagingMappingTemplate(c *gin.Context) {
-	hospitalID := c.Param("id")
+	hospitalID, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
 
 	var body struct {
 		Name   string                      `json:"name"`
 		Config models.ImagingMappingConfig `json:"config"`
 	}
-	if err := c.ShouldBindJSON(&body); err != nil {
-		c.JSON(http.StatusBadRequest, models.Error("请求参数错误"))
+	if !bindJSON(c, &body) {
+		return
+	}
+	if exists, err := hospitalExists(hospitalID); err != nil {
+		serverError(c, err)
+		return
+	} else if !exists {
+		notFound(c, "医院未找到")
 		return
 	}
 
 	cfgJSON, err := json.Marshal(body.Config)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.Error("序列化配置失败"))
+		serverError(c, err)
 		return
 	}
-	ruleName := body.Name
+	ruleName := strings.TrimSpace(body.Name)
 	if ruleName == "" {
 		ruleName = "default"
 	}
 
-	var existingID int64
-	queryErr := database.DB.QueryRow(
-		`SELECT id FROM hospital_rules WHERE hospital_id = ? AND rule_type = 'imaging_mapping' LIMIT 1`, hospitalID,
-	).Scan(&existingID)
-
-	if queryErr != nil {
-		res, err := database.DB.Exec(
-			`INSERT INTO hospital_rules (hospital_id, rule_name, rule_type, column_mappings) VALUES (?, ?, 'imaging_mapping', ?)`,
-			hospitalID, ruleName, string(cfgJSON),
-		)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, models.Error(sanitizeError(err)))
-			return
-		}
-		newID, _ := res.LastInsertId()
-		c.JSON(http.StatusOK, models.Success(gin.H{"id": newID}))
-	} else {
-		_, err := database.DB.Exec(
-			`UPDATE hospital_rules SET rule_name = ?, column_mappings = ?, updated_at = datetime('now') WHERE id = ?`,
-			ruleName, string(cfgJSON), existingID,
-		)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, models.Error(sanitizeError(err)))
-			return
-		}
-		c.JSON(http.StatusOK, models.Success(gin.H{"id": existingID}))
+	id, err := saveMappingTemplate(hospitalID, "imaging_mapping", ruleName, string(cfgJSON))
+	if err != nil {
+		serverError(c, err)
+		return
 	}
+	services.LogAction("save_imaging_mapping_template", "保存影像映射模板", "hospital", hospitalID, nil)
+	c.JSON(http.StatusOK, models.Success(gin.H{"id": id}))
 }
 
 func UpdateImagingReport(c *gin.Context) {
-	id := c.Param("id")
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
 
 	var req struct {
-		ExamItemName    string  `json:"exam_item_name"`
-		InspectNo       string  `json:"inspect_no"`
-		ExamSite        string  `json:"exam_site"`
-		ExamDescription string  `json:"exam_description"`
-		DiagnosisResult string  `json:"diagnosis_result"`
-		ReportType      string  `json:"report_type"`
-		HospitalID      *int64  `json:"hospital_id"`
-		SampleDate      string  `json:"sample_date"`
+		ExamItemName    string `json:"exam_item_name"`
+		InspectNo       string `json:"inspect_no"`
+		ExamSite        string `json:"exam_site"`
+		ExamDescription string `json:"exam_description"`
+		DiagnosisResult string `json:"diagnosis_result"`
+		ReportType      string `json:"report_type"`
+		HospitalID      *int64 `json:"hospital_id"`
+		SampleDate      string `json:"sample_date"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, models.Error(err.Error()))
+	if !bindJSON(c, &req) {
+		return
+	}
+	if req.ReportType != "" && !imagingReportTypes[req.ReportType] {
+		badRequest(c, "report_type 无效")
+		return
+	}
+	if req.SampleDate != "" && !isValidDate(req.SampleDate) {
+		badRequest(c, "sample_date 必须为有效的 YYYY-MM-DD 日期")
 		return
 	}
 
@@ -517,13 +721,26 @@ func UpdateImagingReport(c *gin.Context) {
 	if hospID != nil && *hospID == 0 {
 		hospID = nil
 	}
+	if hospID != nil {
+		if *hospID < 0 {
+			badRequest(c, "hospital_id 无效")
+			return
+		}
+		if exists, err := hospitalExists(*hospID); err != nil {
+			serverError(c, err)
+			return
+		} else if !exists {
+			badRequest(c, "指定的医院不存在")
+			return
+		}
+	}
 
-	_, err := database.DB.Exec(
-		`UPDATE imaging_reports SET 
+	result, err := database.DB.Exec(
+		`UPDATE imaging_reports SET
 		exam_item_name=?, inspect_no=?,
 		exam_site=?, exam_description=?, diagnosis_result=?,
 		report_type=COALESCE(NULLIF(?, ''), report_type),
-		hospital_id=?, sample_date=?,
+		hospital_id=?, sample_date=COALESCE(NULLIF(?, ''), sample_date),
 		updated_at=datetime('now')
 		WHERE id=?`,
 		req.ExamItemName, req.InspectNo,
@@ -531,159 +748,198 @@ func UpdateImagingReport(c *gin.Context) {
 		req.ReportType, hospID, req.SampleDate, id,
 	)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.Error(sanitizeError(err)))
+		serverError(c, err)
 		return
 	}
-
+	if n, _ := result.RowsAffected(); n == 0 {
+		notFound(c, "影像报告未找到")
+		return
+	}
+	services.LogAction("update", "更新影像报告", "imaging_report", id, nil)
 	c.JSON(http.StatusOK, models.Success(nil))
 }
 
 func DeleteImagingReport(c *gin.Context) {
-	id := c.Param("id")
-
-	var filePath string
-	if err := database.DB.QueryRow(`SELECT file_path FROM imaging_reports WHERE id = ?`, id).Scan(&filePath); err != nil && err != sql.ErrNoRows {
-		c.JSON(http.StatusInternalServerError, models.Error(sanitizeError(err)))
+	id, ok := parseIDParam(c, "id")
+	if !ok {
 		return
 	}
 
-	_, err := database.DB.Exec(`DELETE FROM imaging_reports WHERE id = ?`, id)
+	var filePath, thumbnailPath, status string
+	err := database.DB.QueryRow(
+		`SELECT file_path, COALESCE(thumbnail_path,''), ocr_status FROM imaging_reports WHERE id = ?`, id,
+	).Scan(&filePath, &thumbnailPath, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		notFound(c, "影像报告未找到")
+		return
+	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.Error(sanitizeError(err)))
+		serverError(c, err)
+		return
+	}
+	if status == "processing" {
+		conflict(c, "报告正在 OCR 处理中，请稍后再删除")
 		return
 	}
 
-	if filePath != "" {
-		if err := os.Remove(filePath); err != nil {
-			log.Printf("[imaging] 删除文件失败: %s err=%v", filePath, err)
-		}
+	result, err := database.DB.Exec(
+		`DELETE FROM imaging_reports WHERE id = ? AND ocr_status != 'processing'`, id)
+	if err != nil {
+		serverError(c, err)
+		return
 	}
+	if n, _ := result.RowsAffected(); n == 0 {
+		conflict(c, "报告状态已变化，请刷新后重试")
+		return
+	}
+	// 只删上传目录内的文件（removeUploadFile 内部校验路径）。
+	removeUploadFile(filePath)
+	removeUploadFile(thumbnailPath)
 
+	services.LogAction("delete", "删除影像报告", "imaging_report", id, nil)
 	c.JSON(http.StatusOK, models.Success(nil))
 }
 
 func GetImagingReportImage(c *gin.Context) {
-	id := c.Param("id")
-
-	var filePath string
-	err := database.DB.QueryRow(`SELECT file_path FROM imaging_reports WHERE id = ?`, id).Scan(&filePath)
-	if err != nil {
-		c.JSON(http.StatusNotFound, models.Error("影像报告未找到"))
+	id, ok := parseIDParam(c, "id")
+	if !ok {
 		return
 	}
 
+	var filePath string
+	err := database.DB.QueryRow(`SELECT file_path FROM imaging_reports WHERE id = ?`, id).Scan(&filePath)
+	if errors.Is(err, sql.ErrNoRows) {
+		notFound(c, "影像报告未找到")
+		return
+	}
+	if err != nil {
+		serverError(c, err)
+		return
+	}
+	serveUploadFile(c, filePath)
+}
+
+// finalizeImagingReport confirms/imports a reviewed imaging report.
+func finalizeImagingReport(c *gin.Context, action, actionLabel string, withStatus bool) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	if _, ok := guardReportState(c, imagingReportsTable, id, "review"); !ok {
+		return
+	}
+
+	result, err := database.DB.Exec(
+		`UPDATE imaging_reports SET ocr_status = 'imported', updated_at = datetime('now')
+		 WHERE id = ? AND ocr_status = 'review'`, id)
+	if err != nil {
+		serverError(c, err)
+		return
+	}
+	if n, _ := result.RowsAffected(); n == 0 {
+		conflict(c, "报告状态已变化，请刷新后重试")
+		return
+	}
+
+	services.LogAction(action, actionLabel, "imaging_report", id, nil)
+	if withStatus {
+		c.JSON(http.StatusOK, models.Success(gin.H{"status": "imported"}))
+		return
+	}
+	c.JSON(http.StatusOK, models.Success(nil))
+}
+
+func ConfirmImagingReport(c *gin.Context) {
+	finalizeImagingReport(c, "imaging_confirm", "确认影像报告", false)
+}
+
+func ImportImagingReport(c *gin.Context) {
+	finalizeImagingReport(c, "imaging_import", "导入影像报告", true)
+}
+
+// ReOCRImagingReport re-runs OCR on an imaging report in the background.
+// Imported reports are protected from being overwritten.
+func ReOCRImagingReport(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+
+	unlock := lockReport(imagingReportsTable, id)
+	defer unlock()
+
+	if _, ok := guardReportState(c, imagingReportsTable, id, "review", "failed", "pending"); !ok {
+		return
+	}
+
+	var filePath string
+	err := database.DB.QueryRow(`SELECT file_path FROM imaging_reports WHERE id = ?`, id).Scan(&filePath)
+	if errors.Is(err, sql.ErrNoRows) {
+		notFound(c, "影像报告未找到")
+		return
+	}
+	if err != nil {
+		serverError(c, err)
+		return
+	}
 	if !validateFilePath(filePath) {
 		c.JSON(http.StatusForbidden, models.Error("非法文件路径"))
 		return
 	}
-
-	if _, err := os.Stat(filePath); os.IsNotExist(err) {
-		c.JSON(http.StatusNotFound, models.Error("原始文件不存在"))
+	info, err := os.Stat(filePath)
+	if err != nil || info.IsDir() || info.Size() > appconst.MaxUploadSize {
+		badRequest(c, "原始文件不存在或超过大小上限")
+		return
+	}
+	if !checkOCRQuotaAvailable(c) {
 		return
 	}
 
-	c.Header("Cache-Control", "no-cache, no-store, must-revalidate")
-	c.Header("Pragma", "no-cache")
-	c.Header("Expires", "0")
-	c.File(filePath)
-}
-
-func ConfirmImagingReport(c *gin.Context) {
-	id := c.Param("id")
-
-	_, err := database.DB.Exec(`UPDATE imaging_reports SET ocr_status = 'imported', updated_at = datetime('now') WHERE id = ?`, id)
+	cfg, err := config.Load()
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.Error(sanitizeError(err)))
+		serverError(c, err)
 		return
 	}
 
-	reportID, _ := strconv.ParseInt(id, 10, 64)
-	services.LogAction("imaging_confirm", "确认影像报告", "imaging_report", reportID, nil)
-
-	c.JSON(http.StatusOK, models.Success(nil))
-}
-
-func ImportImagingReport(c *gin.Context) {
-	id := c.Param("id")
-
-	_, err := database.DB.Exec(`UPDATE imaging_reports SET ocr_status = 'imported', updated_at = datetime('now') WHERE id = ?`, id)
+	// 状态 CAS 置 processing，之后后台任务回写都带 processing 条件。
+	res, err := database.DB.Exec(
+		`UPDATE imaging_reports SET ocr_status = 'processing', updated_at = datetime('now')
+		 WHERE id = ? AND ocr_status IN ('review','failed','pending')`, id)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.Error(sanitizeError(err)))
+		serverError(c, err)
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		conflict(c, "报告状态已变化，请刷新后重试")
 		return
 	}
 
-	reportID, _ := strconv.ParseInt(id, 10, 64)
-	services.LogAction("imaging_import", "导入影像报告", "imaging_report", reportID, nil)
-
-	c.JSON(http.StatusOK, models.Success(gin.H{"status": "imported"}))
-}
-
-func ReOCRImagingReport(c *gin.Context) {
-	id := c.Param("id")
-
-	var filePath string
-	err := database.DB.QueryRow(`SELECT file_path FROM imaging_reports WHERE id = ?`, id).Scan(&filePath)
-	if err != nil {
-		c.JSON(http.StatusNotFound, models.Error("影像报告未找到"))
+	if !BeginOCRTask() {
+		_, _ = database.DB.Exec(
+			`UPDATE imaging_reports SET ocr_status = 'failed' WHERE id = ? AND ocr_status = 'processing'`, id)
+		c.JSON(http.StatusServiceUnavailable, models.Error("服务正在关停，请稍后再试"))
 		return
 	}
-
-	if _, err := database.DB.Exec(`UPDATE imaging_reports SET ocr_status = 'processing' WHERE id = ?`, id); err != nil {
-		c.JSON(http.StatusInternalServerError, models.Error(sanitizeError(err)))
-		return
-	}
-
-	OCRWaitGroup.Add(1)
 	go func() {
-		defer OCRWaitGroup.Done()
-		fileBytes, err := os.ReadFile(filePath)
+		defer EndOCRTask()
+		f, err := os.Open(filePath)
 		if err != nil {
-			log.Printf("[imaging] 读取文件失败: %v", err)
-			database.DB.Exec(`UPDATE imaging_reports SET ocr_status = 'failed' WHERE id = ?`, id)
+			log.Printf("[imaging] 读取文件失败: reportID=%d err=%v", id, err)
+			_, _ = database.DB.Exec(
+				`UPDATE imaging_reports SET ocr_status = 'failed' WHERE id = ? AND ocr_status = 'processing'`, id)
 			return
 		}
-
-		cfg, err := config.Load()
+		fileBytes, err := readLimited(f, appconst.MaxUploadSize)
+		f.Close()
 		if err != nil {
-			log.Printf("[imaging] 配置加载失败: %v", err)
-			database.DB.Exec(`UPDATE imaging_reports SET ocr_status = 'failed' WHERE id = ?`, id)
+			log.Printf("[imaging] 读取文件失败: reportID=%d err=%v", id, err)
+			_, _ = database.DB.Exec(
+				`UPDATE imaging_reports SET ocr_status = 'failed' WHERE id = ? AND ocr_status = 'processing'`, id)
 			return
 		}
-		ocrResults, err := services.Recognize(fileBytes, cfg)
-
-		apiSuccess := err == nil
-		if quotaErr := services.RecordOCRCall(apiSuccess); quotaErr != nil {
-			log.Printf("[imaging] record quota: %v", quotaErr)
-		}
-
-		if err != nil {
-			database.DB.Exec(`UPDATE imaging_reports SET ocr_status = 'failed' WHERE id = ?`, id)
-			return
-		}
-
-		ocrJSON, err := json.Marshal(ocrResults)
-		if err != nil {
-			log.Printf("[imaging] 序列化OCR结果失败: reportID=%s err=%v", id, err)
-		} else {
-			if _, dbErr := database.DB.Exec(`UPDATE imaging_reports SET ocr_raw_json = ? WHERE id = ?`, string(ocrJSON), id); dbErr != nil {
-				log.Printf("[imaging] 存储OCR原始数据失败: reportID=%s err=%v", id, dbErr)
-			}
-		}
-
-		if len(ocrResults) == 0 {
-			database.DB.Exec(`UPDATE imaging_reports SET ocr_status = 'failed' WHERE id = ?`, id)
-			return
-		}
-
-		parsed := services.ParseImagingReport(ocrResults)
-
-		database.DB.Exec(
-			`UPDATE imaging_reports SET exam_item_name=?, inspect_no=?, exam_site=?, exam_description=?, diagnosis_result=?, ocr_status='review' WHERE id = ?`,
-			parsed.ExamItemName, parsed.InspectNo, parsed.ExamSite, parsed.ExamDescription, parsed.DiagnosisResult, id,
-		)
-
-		log.Printf("[imaging] ReOCR完成: reportID=%s", id)
+		runImagingOCR(id, fileBytes, cfg, false)
 	}()
 
+	services.LogAction("imaging_re_ocr", "影像重新识别", "imaging_report", id, nil)
 	c.JSON(http.StatusOK, models.Success(gin.H{"status": "processing"}))
 }

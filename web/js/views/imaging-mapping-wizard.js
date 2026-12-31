@@ -52,6 +52,12 @@ const ImagingMappingWizard = Vue.defineComponent({
       </button>
     </div>
 
+    <!-- 错误提示条（图片/PDF 加载失败、OCR 数据加载失败等） -->
+    <div v-if="imageError || loadError"
+         class="px-6 py-2 bg-red-50 border-b border-red-200 text-sm text-red-700 shrink-0">
+      ⚠ {{ loadError || imageError }}
+    </div>
+
     <!-- ════ STEP 1：可视化预览 + 自动高亮 ════ -->
     <div v-if="step===1" class="flex flex-1 min-h-0">
       <!-- 左侧：Canvas 预览 -->
@@ -60,12 +66,16 @@ const ImagingMappingWizard = Vue.defineComponent({
            style="overflow:hidden;">
         <canvas ref="canvasRef"
                 style="position:absolute;inset:0;cursor:default;touch-action:none;"
-                @click="onCanvasClick"
+                @click="onCanvasClick($event, 1)"
                 @wheel="onWheel"
-                @mousedown="onMouseDown"
+                @mousedown="onMouseDown($event, 1)"
                 @mousemove="onMouseMove"
                 @mouseup="onMouseUp"
-                @mouseleave="onMouseUp"></canvas>
+                @mouseleave="onMouseUp"
+                @touchstart="onTouchStart($event, 1)"
+                @touchmove="onTouchMove"
+                @touchend="onTouchEnd($event, 1)"
+                @touchcancel="onTouchEnd($event, 1)"></canvas>
         <!-- 缩放级别指示 -->
         <div class="absolute bottom-2 right-2 text-white/60 text-xs bg-black/40 px-2 py-1 rounded select-none">
           {{ (zoomLevel * 100).toFixed(0) }}%
@@ -144,7 +154,7 @@ const ImagingMappingWizard = Vue.defineComponent({
 
             <!-- 编辑模式 -->
             <div v-if="editingField === field.key" class="mt-2">
-              <textarea v-model="fieldEditValues[field.key]"
+              <textarea v-model="editDraft"
                         class="w-full p-2 text-xs border rounded resize-none"
                         rows="3"
                         @keydown.escape="cancelFieldEdit"
@@ -201,12 +211,16 @@ const ImagingMappingWizard = Vue.defineComponent({
              style="overflow:hidden;">
           <canvas ref="canvasRef2"
                   style="position:absolute;inset:0;cursor:default;touch-action:none;"
-                  @click="onCanvasClick2"
+                  @click="onCanvasClick($event, 2)"
                   @wheel="onWheel"
-                  @mousedown="onMouseDown"
+                  @mousedown="onMouseDown($event, 2)"
                   @mousemove="onMouseMove"
                   @mouseup="onMouseUp"
-                  @mouseleave="onMouseUp"></canvas>
+                  @mouseleave="onMouseUp"
+                  @touchstart="onTouchStart($event, 2)"
+                  @touchmove="onTouchMove"
+                  @touchend="onTouchEnd($event, 2)"
+                  @touchcancel="onTouchEnd($event, 2)"></canvas>
           <!-- 缩放级别指示 -->
           <div class="absolute bottom-2 right-2 text-white/60 text-xs bg-black/40 px-2 py-1 rounded select-none">
             {{ (zoomLevel * 100).toFixed(0) }}%
@@ -218,7 +232,7 @@ const ImagingMappingWizard = Vue.defineComponent({
           <div class="flex flex-wrap gap-2">
             <div v-for="(block, idx) in ocrBlocks" :key="idx"
                  draggable="true"
-                 @dragstart="onDragStart(idx)"
+                 @dragstart="onDragStart(idx, $event)"
                  class="px-2 py-1 rounded text-xs cursor-grab active:cursor-grabbing transition-all"
                  :style="{background: getBlockColor(block, idx)}"
                  :title="block.text">
@@ -251,12 +265,13 @@ const ImagingMappingWizard = Vue.defineComponent({
           </label>
         </div>
         <div class="flex gap-3">
-          <button @click="step=2" class="px-4 py-2 border rounded-lg text-sm hover:bg-slate-100">
+          <button @click="step=2" :disabled="isSaving"
+                  class="px-4 py-2 border rounded-lg text-sm hover:bg-slate-100 disabled:opacity-40">
             ← 返回调整
           </button>
-          <button @click="doApplyAndFinish"
-                  class="px-6 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700">
-            确认并保存
+          <button @click="doApplyAndFinish" :disabled="isSaving"
+                  class="px-6 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 disabled:opacity-40">
+            {{ isSaving ? '保存中…' : '确认并保存' }}
           </button>
         </div>
       </div>
@@ -264,14 +279,14 @@ const ImagingMappingWizard = Vue.defineComponent({
 
     <!-- ── 底栏：导航按钮 ── -->
     <div class="flex items-center justify-between px-6 py-3 border-t bg-white shrink-0">
-      <button v-if="step > 1" @click="step--"
-              class="px-4 py-2 border rounded-lg text-sm hover:bg-slate-100">
+      <button v-if="step > 1" @click="step--" :disabled="isSaving"
+              class="px-4 py-2 border rounded-lg text-sm hover:bg-slate-100 disabled:opacity-40">
         ← 上一步
       </button>
       <div v-else></div>
       <div class="flex items-center gap-2">
-        <button v-if="step < 3" @click="step++"
-                class="px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700">
+        <button v-if="step < 3" @click="step++" :disabled="isSaving"
+                class="px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 disabled:opacity-40">
           下一步 →
         </button>
       </div>
@@ -289,7 +304,37 @@ const ImagingMappingWizard = Vue.defineComponent({
     const ocrBlocks = Vue.ref([]);
     const blocksLoading = Vue.ref(false);
     const pdfLoading = Vue.ref(false);
-    const isPdf = Vue.computed(() => props.filePath.toLowerCase().endsWith(".pdf"));
+    const isSaving = Vue.ref(false);
+    const imageError = Vue.ref("");
+    const loadError = Vue.ref("");
+    const isPdf = Vue.computed(() =>
+      (props.filePath || "").toLowerCase().endsWith(".pdf"),
+    );
+    // 请求序号：关/开、切换报告时递增，旧异步响应凭此作废
+    let loadSeq = 0;
+    // api 约定：HTTP 错误或 code!==0 抛 Error，AbortError 返回 null；
+    // 这里兜底校验，null / code!==0 一律按失败处理。
+    function ensureOk(r, fallback) {
+      if (!r) throw new Error(fallback || "请求无响应（可能已取消）");
+      if (r.code !== undefined && r.code !== 0)
+        throw new Error(r.message || fallback || "请求失败");
+      return r;
+    }
+    function isStale(seq, reportId) {
+      return seq !== loadSeq || String(props.reportId) !== String(reportId);
+    }
+    function destroyPdf() {
+      if (pdfRenderTask) {
+        try { pdfRenderTask.cancel(); } catch (e) { /* 忽略 */ }
+        pdfRenderTask = null;
+      }
+      if (pdfDoc) {
+        try { pdfDoc.destroy(); } catch (e) { /* 忽略重复销毁 */ }
+        pdfDoc = null;
+      }
+      pdfPage = null;
+      pdfBgCanvas = null;
+    }
 
     // Canvas 引用
     const canvasRef = Vue.ref(null);
@@ -312,6 +357,10 @@ const ImagingMappingWizard = Vue.defineComponent({
     let isPanning = false;
     let panOffsetX = 0, panOffsetY = 0;
     let lastMouseX = 0, lastMouseY = 0;
+    let panStartX = 0, panStartY = 0, panMoved = false;
+    // 每块 canvas 最近一次渲染的变换参数，点击坐标逆变换时按画布取用，
+    // 避免 Step1/Step2 尺寸不同时用错 offset/scale。
+    const renderInfo = new Map(); // canvas element -> {w,h,offX,offY,scale}
 
     // 字段定义
     const fieldList = [
@@ -335,8 +384,11 @@ const ImagingMappingWizard = Vue.defineComponent({
 
     // 映射配置：field -> [block indices]
     const fieldMappings = Vue.ref({});
-    // 手动编辑的字段值
+    // 已确认的手动编辑值：有此 key 即表示手动覆盖（含空字符串=已清空），
+    // 无 key 才回退到映射 OCR 块文本。编辑中的内容只放在 editDraft 副本里，
+    // 取消编辑丢弃副本，原值自然还原。
     const fieldEditValues = Vue.ref({});
+    const editDraft = Vue.ref("");
     const editingField = Vue.ref(null);
     const activeField = Vue.ref(null);
     const selectedBlockIdx = Vue.ref(-1);
@@ -345,77 +397,127 @@ const ImagingMappingWizard = Vue.defineComponent({
     const saveAsTemplate = Vue.ref(false);
 
     // 初始化：加载 OCR 数据
-    Vue.onMounted(async () => {
+    Vue.onMounted(() => {
+      window.addEventListener("resize", onWindowResize);
       if (props.visible && props.reportId) {
         resetWizardState();
-        await loadOCRBlocks();
+        loadOCRBlocks();
       }
     });
 
-    Vue.watch(() => props.visible, async (val) => {
+    Vue.onUnmounted(() => {
+      window.removeEventListener("resize", onWindowResize);
+      if (resizeRaf) cancelAnimationFrame(resizeRaf);
+      loadSeq++;
+      destroyPdf();
+    });
+
+    Vue.watch(() => props.visible, (val) => {
       if (val && props.reportId) {
         resetWizardState();
-        await loadOCRBlocks();
+        loadOCRBlocks();
+      } else if (!val) {
+        // 关闭：作废在途请求并销毁 PDF，旧响应不得回写
+        loadSeq++;
+        destroyPdf();
+        isPanning = false;
+        blocksLoading.value = false;
+        pdfLoading.value = false;
       }
     });
 
+    // 打开状态下切换到另一份报告：同样重置并重新加载
+    Vue.watch(() => props.reportId, () => {
+      if (props.visible && props.reportId) {
+        resetWizardState();
+        loadOCRBlocks();
+      }
+    });
+
+    let resizeRaf = 0;
+    function onWindowResize() {
+      if (!props.visible || resizeRaf) return;
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = 0;
+        if (!props.visible) return;
+        renderCurrentCanvas();
+      });
+    }
+    function renderCurrentCanvas() {
+      if (step.value === 1) renderCanvas(canvasRef.value, canvasWrapRef.value);
+      else if (step.value === 2) renderCanvas(canvasRef2.value, canvasWrapRef2.value);
+    }
+
     function resetWizardState() {
+      loadSeq++;
+      destroyPdf();
       step.value = 1;
       ocrBlocks.value = [];
       fieldMappings.value = {};
       fieldEditValues.value = {};
+      editDraft.value = "";
       editingField.value = null;
       activeField.value = null;
       selectedBlockIdx.value = -1;
       saveAsTemplate.value = false;
+      imageError.value = "";
+      loadError.value = "";
       zoomLevel.value = 1;
       panOffsetX = 0;
       panOffsetY = 0;
+      isPanning = false;
+      panMoved = false;
       loadedImage = null;
       imgNaturalW = 0;
       imgNaturalH = 0;
       canvasScale = 1;
       canvasOffX = 0;
       canvasOffY = 0;
-      pdfDoc = null;
-      pdfPage = null;
-      pdfBgCanvas = null;
-      if (pdfRenderTask) {
-        pdfRenderTask.cancel();
-        pdfRenderTask = null;
-      }
+      renderInfo.clear();
     }
 
     async function loadOCRBlocks() {
+      const reportId = props.reportId;
+      if (!reportId) return;
+      const seq = ++loadSeq;
       blocksLoading.value = true;
+      loadError.value = "";
       try {
-        const r = await api.getImagingOCRBlocks(props.reportId);
-        if (r.code === 0 && r.data) {
-          let blocks = r.data.blocks || [];
-          ocrBlocks.value = blocks;
-          // 尝试加载医院模板
-          if (props.hospitalId) {
-            await loadHospitalTemplate();
-          }
-          // 如果没有映射，使用自动关键词匹配
-          if (Object.keys(fieldMappings.value).length === 0) {
-            autoMapFields();
-          }
+        const r = ensureOk(
+          await api.getImagingOCRBlocks(reportId),
+          "加载 OCR 数据失败",
+        );
+        if (isStale(seq, reportId)) return; // 旧响应不覆盖新报告
+        ocrBlocks.value = (r.data && r.data.blocks) || [];
+        // 尝试加载医院模板（内部做结构校验，套用成功返回 true）
+        let templateApplied = false;
+        if (props.hospitalId) {
+          templateApplied = await loadHospitalTemplate(seq, reportId);
+          if (isStale(seq, reportId)) return;
         }
+        // 模板未套用（无模板/结构不一致且用户取消）时自动关键词匹配
+        if (!templateApplied) autoMapFields();
       } catch (e) {
-        console.error("加载 OCR 块失败:", e);
+        if (isStale(seq, reportId)) return;
+        loadError.value = "加载 OCR 数据失败：" + (e.message || e);
+        return;
       } finally {
-        blocksLoading.value = false;
+        if (!isStale(seq, reportId)) blocksLoading.value = false;
       }
 
       // PDF 模式：加载 PDF 背景
       if (isPdf.value && ocrBlocks.value.length > 0) {
         pdfLoading.value = true;
-        await loadPdfBackground();
-        pdfLoading.value = false;
-        Vue.nextTick(() => {
-          renderCanvas(canvasRef.value, canvasWrapRef.value);
-        });
+        try {
+          await loadPdfBackground(seq, reportId);
+        } finally {
+          if (!isStale(seq, reportId)) {
+            pdfLoading.value = false;
+            Vue.nextTick(renderCurrentCanvas);
+          }
+        }
+      } else {
+        Vue.nextTick(renderCurrentCanvas);
       }
     }
 
@@ -451,9 +553,10 @@ const ImagingMappingWizard = Vue.defineComponent({
     }
 
     function getFieldValue(key) {
-      // 如果有手动编辑的值，优先使用
-      if (fieldEditValues.value[key] !== undefined && fieldEditValues.value[key] !== "") {
-        return fieldEditValues.value[key];
+      // 有手动编辑记录（含清空后的空字符串）时以编辑值为准，
+      // 空值不回退 OCR 原文，否则字段永远清不掉。
+      if (Object.prototype.hasOwnProperty.call(fieldEditValues.value, key)) {
+        return fieldEditValues.value[key] ?? "";
       }
       // 否则使用映射的 OCR 块内容
       const indices = fieldMappings.value[key] || [];
@@ -486,33 +589,123 @@ const ImagingMappingWizard = Vue.defineComponent({
       return "";
     }
 
-    async function loadHospitalTemplate() {
+    // 模板按 OCR 块下标套用，跨报告时必须校验结构：
+    // 保存模板时在 field_mappings 里附带 __block_count__（源报告块数，
+    // 后端原样保存该 map、解析时跳过未知字段）；旧模板无此标记时
+    // 退化为下标范围 + 字段名校验。不一致时警告并要求确认，
+    // 用户取消则不套用、改走自动关键词匹配。返回是否已套用。
+    async function loadHospitalTemplate(seq, reportId) {
+      let data;
       try {
-        const r = await api.getImagingMappingTemplate(props.hospitalId);
-        if (r.code === 0 && r.data) {
-          fieldMappings.value = r.data.field_mappings || {};
-        }
+        const r = ensureOk(
+          await api.getImagingMappingTemplate(props.hospitalId),
+          "加载医院模板失败",
+        );
+        data = r.data;
       } catch (e) {
-        // 模板不存在时继续使用自动匹配。
+        if (isStale(seq, reportId)) return false;
+        // 模板加载失败不阻断向导，但要让用户知道（改用自动匹配）
+        loadError.value =
+          "医院模板加载失败（" + (e.message || e) + "），已改用自动关键词匹配。";
+        return false;
       }
+      if (isStale(seq, reportId)) return false;
+      if (!data || !data.field_mappings) return false; // 无模板
+
+      const raw = data.field_mappings;
+      const knownFields = new Set(fieldList.map((f) => f.key));
+      const problems = [];
+      const cleaned = {};
+      let mappedCount = 0;
+      const tplBlockCount =
+        Array.isArray(raw.__block_count__) && raw.__block_count__.length
+          ? raw.__block_count__[0]
+          : null;
+      if (tplBlockCount !== null && tplBlockCount !== ocrBlocks.value.length) {
+        problems.push(
+          "模板源报告有 " + tplBlockCount + " 个 OCR 块，当前报告有 " +
+          ocrBlocks.value.length + " 个",
+        );
+      }
+      for (const [field, indices] of Object.entries(raw)) {
+        if (field === "__block_count__") continue;
+        if (!knownFields.has(field)) {
+          problems.push("模板含未知字段「" + field + "」");
+          continue;
+        }
+        if (!Array.isArray(indices)) {
+          problems.push("字段「" + getFieldLabel(field) + "」的映射格式异常");
+          continue;
+        }
+        const valid = [];
+        let dropped = 0;
+        for (const idx of indices) {
+          if (Number.isInteger(idx) && idx >= 0 && idx < ocrBlocks.value.length) {
+            if (!valid.includes(idx)) valid.push(idx);
+          } else {
+            dropped++;
+          }
+        }
+        if (dropped > 0) {
+          problems.push(
+            "字段「" + getFieldLabel(field) + "」有 " + dropped +
+            " 个块下标超出当前报告范围",
+          );
+        }
+        if (valid.length) {
+          cleaned[field] = valid;
+          mappedCount += valid.length;
+        }
+      }
+      if (mappedCount === 0) {
+        if (problems.length) {
+          loadError.value =
+            "医院模板与当前报告结构不一致（" + problems.join("；") +
+            "），未自动套用，已改用自动关键词匹配。";
+        }
+        return false;
+      }
+      if (problems.length) {
+        const ok = confirm(
+          "医院模板与当前报告结构不一致：\n· " + problems.join("\n· ") +
+          "\n\n模板按 OCR 块下标套用，结构不同可能导致字段错位。" +
+          "\n仍要套用模板吗？取消将改用自动关键词匹配。",
+        );
+        if (!ok) return false;
+      }
+      fieldMappings.value = cleaned;
+      return true;
     }
 
-    async function loadPdfBackground() {
+    async function loadPdfBackground(seq, reportId) {
+      const url = props.reportImageUrl;
+      let doc = null;
       try {
-        pdfDoc = await pdfjsLib.getDocument(props.reportImageUrl).promise;
+        doc = await pdfjsLib.getDocument(url).promise;
+        if (isStale(seq, reportId)) {
+          try { doc.destroy(); } catch (e) { /* 忽略 */ }
+          return;
+        }
+        destroyPdf();
+        pdfDoc = doc;
+        doc = null;
         pdfPage = await pdfDoc.getPage(1);
-        await renderPdfToBackground();
+        if (isStale(seq, reportId)) return;
+        await renderPdfToBackground(seq, reportId);
+        if (!isStale(seq, reportId)) imageError.value = "";
       } catch (e) {
-        console.error("[imaging-wizard] pdf.js load error", e);
+        if (doc) { try { doc.destroy(); } catch (err) { /* 忽略 */ } }
+        if (isStale(seq, reportId)) return;
+        imageError.value = "PDF 渲染失败，已切换为 OCR 块分布图显示。";
         pdfPage = null;
         pdfBgCanvas = null;
       }
     }
 
-    async function renderPdfToBackground() {
+    async function renderPdfToBackground(seq, reportId) {
       if (!pdfPage || ocrBlocks.value.length === 0) return;
       if (pdfRenderTask) {
-        pdfRenderTask.cancel();
+        try { pdfRenderTask.cancel(); } catch (e) { /* 忽略 */ }
         pdfRenderTask = null;
       }
 
@@ -529,13 +722,15 @@ const ImagingMappingWizard = Vue.defineComponent({
       bgCtx.fillStyle = "#ffffff";
       bgCtx.fillRect(0, 0, pdfBgCanvas.width, pdfBgCanvas.height);
 
-      pdfRenderTask = pdfPage.render({
+      const task = pdfPage.render({
         canvasContext: bgCtx,
         viewport: scaledViewport,
         background: "#ffffff",
       });
-      await pdfRenderTask.promise;
-      pdfRenderTask = null;
+      pdfRenderTask = task;
+      await task.promise;
+      if (pdfRenderTask === task) pdfRenderTask = null;
+      if (seq !== undefined && isStale(seq, reportId)) pdfBgCanvas = null;
     }
 
     function selectBlock(idx) {
@@ -557,26 +752,42 @@ const ImagingMappingWizard = Vue.defineComponent({
     }
 
     function startFieldEdit(key) {
+      // 编辑副本：只动 editDraft，不碰已确认值，取消即可还原原值
+      editDraft.value = getFieldValue(key);
       editingField.value = key;
-      fieldEditValues.value[key] = getFieldValue(key);
     }
 
     function saveFieldEdit(key) {
-      // 保存手动编辑的值（不改变映射，只覆盖显示值）
+      // 确认编辑：写入手动覆盖值，空字符串也保留（表示已清空）
+      fieldEditValues.value = { ...fieldEditValues.value, [key]: editDraft.value };
       editingField.value = null;
+      editDraft.value = "";
     }
 
     function cancelFieldEdit() {
+      // 丢弃副本，fieldEditValues 未被改动，显示自动还原为原值
       editingField.value = null;
+      editDraft.value = "";
+    }
+
+    // 手动增删映射块时，该字段改以 OCR 块文本为准，清除手动覆盖，
+    // 否则界面值与映射不一致、增删块看似无效。
+    function clearManualOverride(key) {
+      if (Object.prototype.hasOwnProperty.call(fieldEditValues.value, key)) {
+        const next = { ...fieldEditValues.value };
+        delete next[key];
+        fieldEditValues.value = next;
+      }
     }
 
     // 拖拽状态
     const isDraggingOver = Vue.ref(null);
 
     // 拖拽（从 OCR 块列表到字段卡片）
-    function onDragStart(idx) {
-      // 设置拖拽数据
-      event.dataTransfer.setData("text/plain", idx);
+    function onDragStart(idx, event) {
+      if (event && event.dataTransfer) {
+        event.dataTransfer.setData("text/plain", String(idx));
+      }
     }
 
     function onDragOver(fieldKey) {
@@ -599,6 +810,7 @@ const ImagingMappingWizard = Vue.defineComponent({
       }
       if (!fieldMappings.value[fieldKey].includes(idx)) {
         fieldMappings.value[fieldKey].push(idx);
+        clearManualOverride(fieldKey);
       }
 
       // 重新渲染 Canvas
@@ -611,6 +823,7 @@ const ImagingMappingWizard = Vue.defineComponent({
     function removeBlockFromField(fieldKey, blockIdx) {
       if (!fieldMappings.value[fieldKey]) return;
       fieldMappings.value[fieldKey] = fieldMappings.value[fieldKey].filter(idx => idx !== blockIdx);
+      clearManualOverride(fieldKey);
       // 如果字段没有块了，删除该字段
       if (fieldMappings.value[fieldKey].length === 0) {
         delete fieldMappings.value[fieldKey];
@@ -640,15 +853,18 @@ const ImagingMappingWizard = Vue.defineComponent({
     }
 
     // Canvas 渲染（支持缩放和平移）
-    function renderCanvas(canvas, wrapRef) {
+    function renderCanvas(canvas, wrapRef, retry) {
       if (!canvas || !wrapRef) return;
       const wrap = wrapRef;
-      const w = wrap.clientWidth || 800;
-      const h = wrap.clientHeight || 600;
+      const w = wrap.clientWidth;
+      const h = wrap.clientHeight;
 
-      // 如果容器尺寸为 0，延迟重试
+      // 容器未布局完成时有限次重试；canvas 已卸载（切步/关闭）则放弃，
+      // 避免对已销毁 DOM 无限 rAF 循环。
       if (w < 10 || h < 10) {
-        requestAnimationFrame(() => renderCanvas(canvas, wrapRef));
+        if ((retry || 0) < 30 && canvas.isConnected) {
+          requestAnimationFrame(() => renderCanvas(canvas, wrapRef, (retry || 0) + 1));
+        }
         return;
       }
 
@@ -669,8 +885,9 @@ const ImagingMappingWizard = Vue.defineComponent({
       ctx.translate(-w / 2, -h / 2);
       ctx.translate(panOffsetX, panOffsetY);
 
-      if (loadedImage) {
-        // 图片模式：绘制图片背景
+      if (loadedImage && imgNaturalW > 0 && imgNaturalH > 0) {
+        // 图片模式：按当前容器尺寸重算缩放（resize/切步后仍正确）
+        canvasScale = Math.min(w / imgNaturalW, h / imgNaturalH);
         const drawW = imgNaturalW * canvasScale;
         const drawH = imgNaturalH * canvasScale;
         canvasOffX = (w - drawW) / 2;
@@ -770,6 +987,9 @@ const ImagingMappingWizard = Vue.defineComponent({
       }
 
       ctx.restore();
+      renderInfo.set(canvas, {
+        w, h, offX: canvasOffX, offY: canvasOffY, scale: canvasScale,
+      });
     }
 
     // 鼠标滚轮缩放
@@ -783,12 +1003,13 @@ const ImagingMappingWizard = Vue.defineComponent({
       });
     }
 
-    // 鼠标拖拽平移
-    function onMouseDown(e) {
-      if (e.button !== 0) return; // 只响应左键
+    // 鼠标/触摸拖拽平移（which: 1=Step1 画布，2=Step2 画布）
+    function onMouseDown(e, which) {
+      if (e.button !== undefined && e.button !== 0) return; // 只响应左键
       isPanning = true;
-      lastMouseX = e.clientX;
-      lastMouseY = e.clientY;
+      panMoved = false;
+      panStartX = lastMouseX = e.clientX;
+      panStartY = lastMouseY = e.clientY;
     }
 
     function onMouseMove(e) {
@@ -797,42 +1018,79 @@ const ImagingMappingWizard = Vue.defineComponent({
       const dy = e.clientY - lastMouseY;
       lastMouseX = e.clientX;
       lastMouseY = e.clientY;
-      panOffsetX += dx;
-      panOffsetY += dy;
-      Vue.nextTick(() => {
-        renderCanvas(canvasRef.value, canvasWrapRef.value);
-        renderCanvas(canvasRef2.value, canvasWrapRef2.value);
-      });
+      if (Math.abs(e.clientX - panStartX) + Math.abs(e.clientY - panStartY) > 4) {
+        panMoved = true;
+      }
+      // pan 在缩放变换内侧，屏幕位移需除以 zoom 才能跟手
+      panOffsetX += dx / zoomLevel.value;
+      panOffsetY += dy / zoomLevel.value;
+      Vue.nextTick(renderCurrentCanvas);
     }
 
     function onMouseUp() {
       isPanning = false;
     }
 
+    // 触摸：单指拖动平移，轻点选块；preventDefault 防滚动与鼠标事件模拟
+    function touchPoint(e) {
+      const t = (e.changedTouches && e.changedTouches[0]) ||
+                (e.touches && e.touches[0]);
+      return t ? { clientX: t.clientX, clientY: t.clientY } : null;
+    }
+    function onTouchStart(e, which) {
+      if (e.touches && e.touches.length > 1) return;
+      e.preventDefault();
+      const pt = touchPoint(e);
+      if (pt) onMouseDown(pt, which);
+    }
+    function onTouchMove(e) {
+      if (!isPanning) return;
+      e.preventDefault();
+      const pt = touchPoint(e);
+      if (pt) onMouseMove(pt);
+    }
+    function onTouchEnd(e, which) {
+      e.preventDefault();
+      const pt = touchPoint(e);
+      const wasTap = isPanning && !panMoved;
+      onMouseUp();
+      if (wasTap && pt) pickBlockAt(pt, which);
+      panMoved = false;
+    }
+
     function onSourceImageLoad() {
+      if (!props.visible || isPdf.value) return;
       const img = sourceImgRef.value;
-      if (!img) return;
+      if (!img || !img.naturalWidth) return;
       loadedImage = img;
       imgNaturalW = img.naturalWidth;
       imgNaturalH = img.naturalHeight;
-      canvasScale = Math.min(
-        (canvasWrapRef.value?.clientWidth || 800) / imgNaturalW,
-        (canvasWrapRef.value?.clientHeight || 600) / imgNaturalH
-      );
-      Vue.nextTick(() => {
-        renderCanvas(canvasRef.value, canvasWrapRef.value);
-        renderCanvas(canvasRef2.value, canvasWrapRef2.value);
-      });
+      imageError.value = "";
+      Vue.nextTick(renderCurrentCanvas);
     }
 
     function onSourceImageError() {
-      console.error("图片加载失败");
+      if (!props.visible || isPdf.value) return;
+      imageError.value = "报告图片加载失败，已切换为 OCR 块分布图显示。";
+      loadedImage = null;
+      Vue.nextTick(renderCurrentCanvas);
     }
 
-    function onCanvasClick(e) {
-      const rect = canvasRef.value.getBoundingClientRect();
-      const x = (e.clientX - rect.left - canvasOffX) / canvasScale;
-      const y = (e.clientY - rect.top - canvasOffY) / canvasScale;
+    // 点击选块：用当前 step 的 canvas 及其最近一次渲染变换做逆变换。
+    // 渲染变换：screen = center + zoom * (q + pan - center)，
+    // 其中 q 为未缩放画布坐标；OCR 坐标 = (q - off) / scale。
+    function pickBlockAt(e, which) {
+      const canvas = which === 2 ? canvasRef2.value : canvasRef.value;
+      if (!canvas) return;
+      const info = renderInfo.get(canvas);
+      if (!info || !info.scale) return;
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      const qx = (sx - info.w / 2) / zoomLevel.value + info.w / 2 - panOffsetX;
+      const qy = (sy - info.h / 2) / zoomLevel.value + info.h / 2 - panOffsetY;
+      const x = (qx - info.offX) / info.scale;
+      const y = (qy - info.offY) / info.scale;
 
       for (let i = ocrBlocks.value.length - 1; i >= 0; i--) {
         const block = ocrBlocks.value[i];
@@ -842,16 +1100,19 @@ const ImagingMappingWizard = Vue.defineComponent({
         const by2 = block.has_position ? block.top + block.height : block.top + block.height / 2;
         if (x >= bx1 && x <= bx2 && y >= by1 && y <= by2) {
           selectedBlockIdx.value = i;
-          Vue.nextTick(() => {
-            renderCanvas(canvasRef.value, canvasWrapRef.value);
-          });
+          Vue.nextTick(renderCurrentCanvas);
           break;
         }
       }
     }
 
+    function onCanvasClick(e, which) {
+      if (panMoved) { panMoved = false; return; } // 拖动平移后不误选
+      pickBlockAt(e, which);
+    }
+
     function onCanvasClick2(e) {
-      onCanvasClick(e);
+      onCanvasClick(e, 2);
     }
 
     // 步骤导航
@@ -866,8 +1127,13 @@ const ImagingMappingWizard = Vue.defineComponent({
     }
 
     function buildMappingConfig(includeFieldValues) {
+      // 深拷贝映射，避免后续编辑污染已提交/已保存的配置对象
+      const mappings = {};
+      for (const [field, indices] of Object.entries(fieldMappings.value)) {
+        mappings[field] = [...indices];
+      }
       const config = {
-        field_mappings: fieldMappings.value,
+        field_mappings: mappings,
         hospital_id: props.hospitalId || null,
       };
 
@@ -875,8 +1141,8 @@ const ImagingMappingWizard = Vue.defineComponent({
         const values = {};
         for (const [field, value] of Object.entries(fieldEditValues.value)) {
           if (typeof value !== "string") continue;
-          const trimmed = value.trim();
-          if (trimmed) values[field] = trimmed;
+          // 空字符串也提交（表示清空该字段），不跳过
+          values[field] = value.trim();
         }
         if (Object.keys(values).length > 0) {
           config.field_values = values;
@@ -886,51 +1152,88 @@ const ImagingMappingWizard = Vue.defineComponent({
       return config;
     }
 
-    // 应用映射并保存
+    // 应用映射并保存。顺序：apply-mapping（存映射配置+解析字段）
+    // → updateImagingReport 以向导最终值覆盖（后端 apply 会跳过空
+    //   field_values、且 sample_date 为空时保留旧值，只有这一步能真正清空）
+    // → 可选保存医院模板。任一步失败提示并中止，不 emit done，可重试。
     async function doApplyAndFinish() {
-      const config = buildMappingConfig(true);
-
+      if (isSaving.value) return; // 防重复提交
+      if (editingField.value) saveFieldEdit(editingField.value);
+      const reportId = props.reportId;
+      isSaving.value = true;
       try {
-        const r = await api.applyImagingMapping(props.reportId, config);
-        if (r.code === 0) {
-          // 如果选择保存模板
-          if (saveAsTemplate.value && props.hospitalId) {
-            await api.saveImagingMappingTemplate(props.hospitalId, {
-              name: "default",
-              config: buildMappingConfig(false),
-            });
+        ensureOk(
+          await api.applyImagingMapping(reportId, buildMappingConfig(true)),
+          "保存映射失败",
+        );
+        // 取现有报告以保留 hospital_id / report_type（update 接口全字段覆盖）
+        const cur = ensureOk(
+          await api.getImagingReport(reportId),
+          "读取报告失败",
+        ).data || {};
+        const finalValues = {};
+        for (const f of fieldList) finalValues[f.key] = getFieldValue(f.key);
+        ensureOk(
+          await api.updateImagingReport(reportId, {
+            ...finalValues,
+            hospital_id: cur.hospital_id ?? props.hospitalId ?? null,
+            report_type: cur.report_type || "",
+          }),
+          "保存字段失败",
+        );
+        if (saveAsTemplate.value && props.hospitalId) {
+          const tplConfig = buildMappingConfig(false);
+          // 附带源报告块数，供跨报告套用时校验结构（见 loadHospitalTemplate）
+          tplConfig.field_mappings.__block_count__ = [ocrBlocks.value.length];
+          try {
+            ensureOk(
+              await api.saveImagingMappingTemplate(props.hospitalId, {
+                name: "default",
+                config: tplConfig,
+              }),
+              "保存医院模板失败",
+            );
+          } catch (e) {
+            alert(
+              "映射已保存，但医院模板保存失败：" + (e.message || e) +
+              "。可再次点击「确认并保存」重试。",
+            );
+            return;
           }
+        }
+        if (String(props.reportId) === String(reportId) && props.visible) {
           emit("done");
-        } else {
-          alert(r.message || "保存失败");
         }
       } catch (e) {
-        alert("网络错误: " + e.message);
+        if (String(props.reportId) === String(reportId)) {
+          alert("保存失败：" + (e.message || e));
+        }
+      } finally {
+        isSaving.value = false;
       }
     }
 
-    // 监听 step 变化，切换到 Step 2 时重新渲染 Canvas
+    // 监听 step 变化：切步后 canvas DOM 重建，重新渲染当前步画布
     Vue.watch(step, (newVal) => {
-      if (newVal === 2) {
+      if (newVal === 1 || newVal === 2) {
         requestAnimationFrame(() => {
-          requestAnimationFrame(() => {
-            renderCanvas(canvasRef2.value, canvasWrapRef2.value);
-          });
+          requestAnimationFrame(renderCurrentCanvas);
         });
       }
     });
 
     return {
       steps, step,
-      ocrBlocks, blocksLoading, pdfLoading, isPdf,
+      ocrBlocks, blocksLoading, pdfLoading, isPdf, isSaving, imageError, loadError,
       canvasRef, canvasWrapRef, sourceImgRef, canvasRef2, canvasWrapRef2,
       fieldList, fieldColors,
-      fieldMappings, fieldEditValues, editingField, activeField, selectedBlockIdx,
+      fieldMappings, fieldEditValues, editDraft, editingField, activeField, selectedBlockIdx,
       saveAsTemplate, isDraggingOver, zoomLevel,
       getFieldLabel, getFieldValue, getFieldBlockCount, getBlockColor,
       selectBlock, selectField, startFieldEdit, saveFieldEdit, cancelFieldEdit,
       onDragStart, onDragOver, onDragLeave, onDrop, removeBlockFromField,
       onWheel, onMouseDown, onMouseMove, onMouseUp,
+      onTouchStart, onTouchMove, onTouchEnd,
       onSourceImageLoad, onSourceImageError,
       onCanvasClick, onCanvasClick2,
       goStep2, doApplyAndFinish,

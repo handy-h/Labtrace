@@ -11,23 +11,23 @@ type ImagingReportType struct {
 }
 
 type ImagingReport struct {
-	ID               int64  `json:"id"`
-	SubjectID        int64  `json:"subject_id"`
-	HospitalID       *int64 `json:"hospital_id,omitempty"`
-	ReportType       string `json:"report_type"`
-	ExamItemName     string `json:"exam_item_name"`
-	InspectNo        string `json:"inspect_no"`
-	SampleDate       string `json:"sample_date"`
-	ExamSite         string `json:"exam_site"`
-	ExamDescription  string `json:"exam_description"`
-	DiagnosisResult  string `json:"diagnosis_result"`
-	FilePath         string `json:"file_path"`
-	FileMD5          string `json:"file_md5"`
-	OCRStatus        string `json:"ocr_status"`
+	ID              int64  `json:"id"`
+	SubjectID       int64  `json:"subject_id"`
+	HospitalID      *int64 `json:"hospital_id,omitempty"`
+	ReportType      string `json:"report_type"`
+	ExamItemName    string `json:"exam_item_name"`
+	InspectNo       string `json:"inspect_no"`
+	SampleDate      string `json:"sample_date"`
+	ExamSite        string `json:"exam_site"`
+	ExamDescription string `json:"exam_description"`
+	DiagnosisResult string `json:"diagnosis_result"`
+	FilePath        string `json:"file_path"`
+	FileMD5         string `json:"file_md5"`
+	OCRStatus       string `json:"ocr_status"`
 	OCRRawJSON      string `json:"ocr_raw_json,omitempty"`
-	ThumbnailPath    string `json:"thumbnail_path"`
-	CreatedAt        string `json:"created_at"`
-	UpdatedAt        string `json:"updated_at"`
+	ThumbnailPath   string `json:"thumbnail_path"`
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
 
 	HospitalName string `json:"hospital_name,omitempty"`
 	SubjectName  string `json:"subject_name,omitempty"`

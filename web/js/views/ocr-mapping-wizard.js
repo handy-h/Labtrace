@@ -51,6 +51,12 @@ const OCRMappingWizard = Vue.defineComponent({
       </button>
     </div>
 
+    <!-- 错误提示条（图片/PDF 加载失败、OCR 数据加载失败等） -->
+    <div v-if="imageError || loadError"
+         class="px-6 py-2 bg-red-50 border-b border-red-200 text-sm text-red-700 shrink-0">
+      ⚠ {{ loadError || imageError }}
+    </div>
+
     <!-- ════ STEP 1：框选区域 ════ -->
     <!-- ╔╔╔╔ STEP 1：框选区域 ╔╔╔╔ -->
     <div v-if="step===1" class="flex flex-1 min-h-0">
@@ -83,7 +89,11 @@ const OCRMappingWizard = Vue.defineComponent({
                 @mousedown="onMouseDown"
                 @mousemove="onMouseMove"
                 @mouseup="onMouseUp"
-                @mouseleave="onMouseUp"></canvas>
+                @mouseleave="onMouseUp"
+                @touchstart="onTouchStart"
+                @touchmove="onTouchMove"
+                @touchend="onTouchEnd"
+                @touchcancel="onTouchEnd"></canvas>
         <!-- 加载中覆盖层 -->
         <div v-if="blocksLoading || pdfLoading"
              style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;z-index:5;"
@@ -274,9 +284,9 @@ const OCRMappingWizard = Vue.defineComponent({
           <span class="text-xs text-slate-400">共 {{ parsedItems.length }} 条记录</span>
         </div>
         <div class="flex items-center gap-2">
-          <button v-if="hospitalId" @click="saveTemplate"
-                  class="px-3 py-1.5 border rounded-lg text-xs text-slate-600 hover:bg-white">
-            💾 保存为医院模板
+          <button v-if="hospitalId" @click="saveTemplate" :disabled="isLoading || templateSaving"
+                  class="px-3 py-1.5 border rounded-lg text-xs text-slate-600 hover:bg-white disabled:opacity-40">
+            {{ templateSaving ? '保存中…' : '💾 保存为医院模板' }}
           </button>
           <button @click="doApplyAndFinish" :disabled="isLoading"
                   class="px-4 py-1.5 bg-green-600 text-white rounded-lg text-sm disabled:opacity-40 hover:bg-green-700 flex items-center gap-2">
@@ -421,6 +431,37 @@ const OCRMappingWizard = Vue.defineComponent({
     const step = Vue.ref(1);
     const steps = ["框选区域", "表头映射", "单元格修复"];
     const isLoading = Vue.ref(false);
+    const templateSaving = Vue.ref(false);
+    // 图片/PDF 背景加载失败提示（模板中展示，成功加载时清除）
+    const imageError = Vue.ref("");
+    // OCR 数据加载失败提示
+    const loadError = Vue.ref("");
+    // 请求序号：关/开、切换报告时递增，旧异步响应凭此作废，不覆盖新报告
+    let loadSeq = 0;
+
+    // api 约定：HTTP 错误或 code!==0 时抛 Error，AbortError 返回 null。
+    // 这里再兜底校验一次，null / code!==0 一律按失败处理，绝不静默当成功。
+    function ensureOk(r, fallback) {
+      if (!r) throw new Error(fallback || "请求无响应（可能已取消）");
+      if (r.code !== undefined && r.code !== 0)
+        throw new Error(r.message || fallback || "请求失败");
+      return r;
+    }
+    function isStale(seq, reportId) {
+      return seq !== loadSeq || String(props.reportId) !== String(reportId);
+    }
+    function destroyPdf() {
+      if (pdfRenderTask) {
+        try { pdfRenderTask.cancel(); } catch (e) { /* 已结束的任务忽略 */ }
+        pdfRenderTask = null;
+      }
+      if (pdfDoc) {
+        try { pdfDoc.destroy(); } catch (e) { /* 忽略重复销毁 */ }
+        pdfDoc = null;
+      }
+      pdfPage = null;
+      pdfBgCanvas = null;
+    }
 
     // ── Step 1 ────────────────────────────────────────────
     const canvasRef = Vue.ref(null);
@@ -556,12 +597,14 @@ const OCRMappingWizard = Vue.defineComponent({
 
     // ── 由 <img ref="sourceImgRef" @load> 事件触发，不再使用 new Image() ──────
     function onSourceImageLoad() {
+      if (!props.visible || isPdf.value) return;
       const img = sourceImgRef.value;
-      if (!img) return;
+      if (!img || !img.naturalWidth) return;
       loadedImage = img;
       imgLoaded = true;
       imgNaturalW = img.naturalWidth;
       imgNaturalH = img.naturalHeight;
+      imageError.value = ""; // 加载成功清除错误提示
       // 如果 API 也已经返回，立刻绘制；否则等 API 回来后再绘
       if (apiBlocksReady) {
         drawCanvasWhenReady();
@@ -570,31 +613,37 @@ const OCRMappingWizard = Vue.defineComponent({
     }
 
     function onSourceImageError() {
-      // 图片加载失败（也可能是 PDF)：降级为无图模式，继续用 OCR 块分布图
+      if (!props.visible || isPdf.value) return;
+      // 图片加载失败：明确提示，并降级为无图模式继续用 OCR 块分布图
+      imageError.value = "报告图片加载失败，已切换为 OCR 块分布图显示（框选仍可进行）。";
+      loadedImage = null;
       imgLoaded = true; // 标记为就绪（无图模式）
       if (apiBlocksReady) drawCanvasWhenReady();
       // 否则等 loadBlocks 完成后自动触发
     }
 
     // 两路（图片 + API）都就绪后调用，安全绘制 canvas
-    function drawCanvasWhenReady() {
+    function drawCanvasWhenReady(retry) {
+      if (!props.visible || step.value !== 1) return;
       if (!imgLoaded || !apiBlocksReady) return;
       if (noPositionMode.value) return; // 无位置模式不需要绘制
+      retry = retry || 0;
 
       const canvas = canvasRef.value;
       const wrap = canvasWrapRef.value;
       if (!canvas || !wrap) {
-        requestAnimationFrame(drawCanvasWhenReady);
+        // DOM 尚未挂载时有限次重试，避免切步/关闭后无限 rAF 循环
+        if (retry < 30) requestAnimationFrame(() => drawCanvasWhenReady(retry + 1));
         return;
       }
 
       // 用 wrap.getBoundingClientRect() 获取真实 CSS 渲染尺寸
       // 比 clientWidth/clientHeight 更可靠（尤其对 flex 容器内的元素）
       const rect = wrap.getBoundingClientRect();
-      const w = Math.round(rect.width) || 800;
-      const h = Math.round(rect.height) || 600;
+      const w = Math.round(rect.width);
+      const h = Math.round(rect.height);
       if (w < 10 || h < 10) {
-        requestAnimationFrame(drawCanvasWhenReady);
+        if (retry < 30) requestAnimationFrame(() => drawCanvasWhenReady(retry + 1));
         return;
       }
 
@@ -603,7 +652,7 @@ const OCRMappingWizard = Vue.defineComponent({
       canvas.width = w;
       canvas.height = h;
 
-      if (loadedImage) {
+      if (loadedImage && imgNaturalW > 0 && imgNaturalH > 0) {
         canvasScale = Math.min(w / imgNaturalW, h / imgNaturalH);
       }
       blocksLoading.value = false;
@@ -611,21 +660,27 @@ const OCRMappingWizard = Vue.defineComponent({
     }
 
     async function loadBlocks() {
-      if (!props.reportId) return;
+      const reportId = props.reportId;
+      if (!reportId) return;
+      const seq = ++loadSeq;
       apiBlocksReady = false;
       blocksLoading.value = true;
+      loadError.value = "";
+      let data;
       try {
-        const r = await api.getOCRBlocks(props.reportId);
-        if (r.code === 0 && r.data) {
-          ocrBlocks.value = r.data.blocks || [];
-          autoRegion.value = r.data.auto_region || null;
-          if (autoRegion.value && autoRegion.value.w > 0) {
-            selectionRect.value = { ...autoRegion.value };
-          }
-        }
+        const r = ensureOk(await api.getOCRBlocks(reportId), "加载 OCR 数据失败");
+        data = r.data || {};
       } catch (e) {
+        if (isStale(seq, reportId)) return; // 已切换报告，旧错误不打扰新报告
         blocksLoading.value = false;
+        loadError.value = "加载 OCR 数据失败：" + (e.message || e);
         return;
+      }
+      if (isStale(seq, reportId)) return; // 旧响应不覆盖新报告
+      ocrBlocks.value = data.blocks || [];
+      autoRegion.value = data.auto_region || null;
+      if (autoRegion.value && autoRegion.value.w > 0) {
+        selectionRect.value = { ...autoRegion.value };
       }
       apiBlocksReady = true;
 
@@ -642,11 +697,15 @@ const OCRMappingWizard = Vue.defineComponent({
       // PDF 模式：用 pdf.js 加载 PDF 页面，渲染到离屏 canvas 作为背景
       if (isPdf.value) {
         pdfLoading.value = true;
-        loadPdfBackground().finally(() => {
-          pdfLoading.value = false;
-          imgLoaded = true;
-          drawCanvasWhenReady();
-        });
+        try {
+          await loadPdfBackground(seq, reportId);
+        } finally {
+          if (!isStale(seq, reportId)) {
+            pdfLoading.value = false;
+            imgLoaded = true;
+            drawCanvasWhenReady();
+          }
+        }
         return;
       }
 
@@ -720,22 +779,36 @@ const OCRMappingWizard = Vue.defineComponent({
     // Load PDF via pdf.js and render the first page to an offscreen canvas.
     // The offscreen canvas is rendered at a scale such that its width matches
     // the OCR coordinate width, so OCR coordinates map 1:1 to the PDF image.
-    async function loadPdfBackground() {
+    async function loadPdfBackground(seq, reportId) {
+      const url = props.reportImageUrl;
+      let doc = null;
       try {
-        pdfDoc = await pdfjsLib.getDocument(props.reportImageUrl).promise;
+        doc = await pdfjsLib.getDocument(url).promise;
+        if (isStale(seq, reportId)) {
+          try { doc.destroy(); } catch (e) { /* 忽略 */ }
+          return;
+        }
+        destroyPdf(); // 释放上一份 PDF
+        pdfDoc = doc;
+        doc = null;
         pdfPage = await pdfDoc.getPage(1);
-        await renderPdfToBackground();
+        if (isStale(seq, reportId)) return;
+        await renderPdfToBackground(seq, reportId);
+        if (!isStale(seq, reportId)) imageError.value = "";
       } catch (e) {
-        // Fall back to block-only (dark background) on error
+        if (doc) { try { doc.destroy(); } catch (err) { /* 忽略 */ } }
+        if (isStale(seq, reportId)) return;
+        // 渲染失败：明确提示，降级为 OCR 块分布图
+        imageError.value = "PDF 渲染失败，已切换为 OCR 块分布图显示（框选仍可进行）。";
         pdfPage = null;
         pdfBgCanvas = null;
       }
     }
 
-    async function renderPdfToBackground() {
+    async function renderPdfToBackground(seq, reportId) {
       if (!pdfPage || ocrBlocks.value.length === 0) return;
       // Cancel any previous render
-      if (pdfRenderTask) { pdfRenderTask.cancel(); pdfRenderTask = null; }
+      if (pdfRenderTask) { try { pdfRenderTask.cancel(); } catch (e) { /* 忽略 */ } pdfRenderTask = null; }
 
       const bbox = computeOcrBbox();
       const viewport = pdfPage.getViewport({ scale: 1 });
@@ -747,12 +820,14 @@ const OCRMappingWizard = Vue.defineComponent({
       pdfBgCanvas.width = scaledViewport.width;
       pdfBgCanvas.height = scaledViewport.height;
 
-      pdfRenderTask = pdfPage.render({
+      const task = pdfPage.render({
         canvasContext: pdfBgCanvas.getContext("2d"),
         viewport: scaledViewport,
       });
-      await pdfRenderTask.promise;
-      pdfRenderTask = null;
+      pdfRenderTask = task;
+      await task.promise;
+      if (pdfRenderTask === task) pdfRenderTask = null;
+      if (seq !== undefined && isStale(seq, reportId)) pdfBgCanvas = null;
     }
 
     function redrawCanvas() {
@@ -775,7 +850,7 @@ const OCRMappingWizard = Vue.defineComponent({
         canvasOffX = (cw - drawW) / 2;
         canvasOffY = (ch - drawH) / 2;
         ctx.drawImage(loadedImage, canvasOffX, canvasOffY, drawW, drawH);
-      } else if (pdfBgCanvas && isPdf) {
+      } else if (pdfBgCanvas && isPdf.value) {
         // PDF 模式：绘制 pdf.js 渲染的离屏 canvas 作为背景。
         // OCR 坐标与 PDF 背景对齐——pdfBgCanvas 按 OCR 坐标空间的宽度渲染。
         const bbox = computeOcrBbox();
@@ -952,13 +1027,14 @@ const OCRMappingWizard = Vue.defineComponent({
     }
 
     function onMouseDown(e) {
+      if (!canvasRef.value || !canvasScale) return;
       isDragging = true;
       const rect = canvasRef.value.getBoundingClientRect();
       dragStart = canvasToImg(e.clientX - rect.left, e.clientY - rect.top);
       selectionRect.value = null;
     }
     function onMouseMove(e) {
-      if (!isDragging) return;
+      if (!isDragging || !canvasRef.value || !canvasScale) return;
       const rect = canvasRef.value.getBoundingClientRect();
       const cur = canvasToImg(e.clientX - rect.left, e.clientY - rect.top);
       selectionRect.value = {
@@ -971,12 +1047,36 @@ const OCRMappingWizard = Vue.defineComponent({
       redrawCanvas();
     }
     function onMouseUp() {
+      if (!isDragging) return;
       isDragging = false;
       // 拖拽区域太小时还原为自动识别区域
       if (selectionRect.value && selectionRect.value.w < 10) {
         selectionRect.value = autoRegion.value ? { ...autoRegion.value } : null;
         redrawCanvas();
       }
+    }
+
+    // 触摸框选：映射到鼠标逻辑，preventDefault 防止页面滚动/缩放手势干扰
+    function touchPoint(e) {
+      const t = (e.changedTouches && e.changedTouches[0]) ||
+                (e.touches && e.touches[0]);
+      return t ? { clientX: t.clientX, clientY: t.clientY } : null;
+    }
+    function onTouchStart(e) {
+      if (e.touches && e.touches.length > 1) return; // 多指手势不框选
+      e.preventDefault();
+      const p = touchPoint(e);
+      if (p) onMouseDown(p);
+    }
+    function onTouchMove(e) {
+      if (!isDragging) return;
+      e.preventDefault();
+      const p = touchPoint(e);
+      if (p) onMouseMove(p);
+    }
+    function onTouchEnd(e) {
+      e.preventDefault();
+      onMouseUp();
     }
 
     // ════════════ STEP 2 LOGIC ════════════════════════════
@@ -1306,8 +1406,9 @@ const OCRMappingWizard = Vue.defineComponent({
       if (!canvas || !hasBg) return;
       const wrap = canvas.parentElement;
       if (!wrap) return;
-      const w = wrap.offsetWidth || 700;
-      const h = wrap.offsetHeight || 500;
+      const w = wrap.offsetWidth;
+      const h = wrap.offsetHeight;
+      if (w < 10 || h < 10) return; // 容器未布局完成（切步/resize 中）时不崩、不画错尺寸
       canvas.width = w;
       canvas.height = h;
       canvas.style.width = w + "px";
@@ -1388,22 +1489,28 @@ const OCRMappingWizard = Vue.defineComponent({
     // ════════════ STEP 3 LOGIC ════════════════════════════
 
     async function goStep3() {
-      if (step2Error.value) return;
+      if (step2Error.value || isLoading.value) return; // 防重复提交
+      if (!selectionRect.value) { alert("请先框选表格区域"); return; }
+      const reportId = props.reportId;
+      const seq = loadSeq;
       isLoading.value = true;
       try {
         const cfg = buildMappingConfig();
-        const r = await api.applyColumnMapping(props.reportId, cfg);
-        if (r.code === 0 && r.data) {
-          parsedItems.value = r.data.items || [];
-          originalItemIds.value = new Set(parsedItems.value.map(it => it.id).filter(Boolean));
-          undoStack.value = [];
-          redoStack.value = [];
-          step.value = 3;
-        } else {
-          alert(r.message || "解析失败，请检查列映射配置");
-        }
+        const r = ensureOk(
+          await api.applyColumnMapping(reportId, cfg),
+          "解析失败，请检查列映射配置",
+        );
+        if (isStale(seq, reportId) || !props.visible) return; // 已切换报告
+        parsedItems.value = (r.data && r.data.items) || [];
+        originalItemIds.value = new Set(parsedItems.value.map(it => it.id).filter(Boolean));
+        undoStack.value = [];
+        redoStack.value = [];
+        selectedRows.value = new Set();
+        editingCell.value = null;
+        step.value = 3;
       } catch (e) {
-        alert("解析请求出错：" + e.message);
+        if (!isStale(seq, reportId))
+          alert("解析失败：" + (e.message || e) + "，请检查列映射配置后重试");
       } finally {
         isLoading.value = false;
       }
@@ -1529,11 +1636,14 @@ const OCRMappingWizard = Vue.defineComponent({
       }
       pushUndo();
       if (field === "test_item_name") {
-        // 按项目名拆为多行
+        // 按项目名拆为多行：首行保留原行 id（落库时走更新），
+        // 其余为 id:null 的新行，doApplyAndFinish 必须为其新建条目，
+        // 无法新建时中止入库并明确提示，绝不静默丢弃。
         const original = parsedItems.value[rowIdx];
-        const newRows = preview.map((t) => ({
+        const newRows = preview.map((t, i) => ({
           ...original,
-          id: null,
+          id: i === 0 ? (original.id ?? null) : null,
+          _created: i === 0 ? original._created : undefined,
           test_item_name: t,
         }));
         parsedItems.value.splice(rowIdx, 1, ...newRows);
@@ -1573,53 +1683,117 @@ const OCRMappingWizard = Vue.defineComponent({
     // ── 保存医院模板 ─────────────────────────────────────
 
     async function saveTemplate() {
-      if (!props.hospitalId) return;
-      const cfg = buildMappingConfig();
+      if (!props.hospitalId || templateSaving.value || isLoading.value) return;
+      templateSaving.value = true;
       try {
-        const r = await api.saveHospitalMappingTemplate(props.hospitalId, {
-          name: "default",
-          config: cfg,
-        });
-        if (r.code === 0) alert("已保存为该医院的默认列映射模板");
-        else alert(r.message || "保存失败");
+        ensureOk(
+          await api.saveHospitalMappingTemplate(props.hospitalId, {
+            name: "default",
+            config: buildMappingConfig(),
+          }),
+          "保存模板失败",
+        );
+        alert("已保存为该医院的默认列映射模板");
       } catch (e) {
-        alert("保存出错：" + e.message);
+        alert("保存模板失败：" + (e.message || e));
+      } finally {
+        templateSaving.value = false;
       }
     }
 
     // ── 完成，触发核效 ───────────────────────────────────
 
+    function itemPayload(item) {
+      return {
+        test_item_name: item.test_item_name || "",
+        original_value: item.original_value || "",
+        original_unit: item.original_unit || "",
+        ref_interval_text: item.ref_interval_text || "",
+        flag: item.flag || "",
+        row_notes: item.row_notes || "",
+        category: item.category || "",
+        confidence: item.confidence ?? 0,
+      };
+    }
+
+    // 完成并入库。顺序：新建分割行 → 删除已删行 → 更新修改行 → import。
+    // 任一步失败立即中止并提示，不执行 import；已成功的新建/删除会记账，
+    // 修正后重试不会重复新建或重复删除。
+    // 说明：applyColumnMapping 会按 OCR 块重新解析并清空全部条目，
+    // 无法承载 Step 3 的分割/编辑结果，故新行走 POST /reports/:id/items；
+    // 当前后端若无此路由，请求会失败并在此明确阻止入库（不静默丢弃新行）。
     async function doApplyAndFinish() {
+      if (isLoading.value) return; // 防重复提交
+      commitCellEdit(); // 提交正在编辑的单元格，避免丢失最后一次输入
+      const reportId = props.reportId;
+      const items = parsedItems.value;
+      const newRows = items.filter((it) => !it.id && !it._created);
+      const blankNew = newRows.find((it) => !(it.test_item_name || "").trim());
+      if (blankNew) {
+        alert("分割产生的新行中存在空的检测项目名，请填写或删除该行后再入库。");
+        return;
+      }
       isLoading.value = true;
       try {
-        // 先删除用户在Step 3中删除的行
-        const currentItemIds = new Set(parsedItems.value.map(it => it.id).filter(Boolean));
-        for (const origId of originalItemIds.value) {
+        // 1) 创建分割产生的新行（id:null）。先做这一步：若后端无新建接口，
+        //    在任何删除/更新/import 之前中止，数据库保持原状。
+        for (const item of items) {
+          if (item.id || item._created) continue;
+          let r;
+          try {
+            r = ensureOk(
+              await api.post("/reports/" + reportId + "/items", itemPayload(item)),
+              "新建报告条目失败",
+            );
+          } catch (e) {
+            throw new Error(
+              "分割产生的新行「" + (item.test_item_name || "") + "」无法保存：" +
+              (e.message || e) +
+              "。后端可能尚无新建报告条目接口（POST /reports/:id/items），" +
+              "已中止入库、未执行导入，您的编辑仍保留在本页；" +
+              "请撤销分割后重试，或待后端补齐该接口后再入库。",
+            );
+          }
+          const newId =
+            (r.data && (r.data.id ?? r.data.item_id ??
+              (r.data.item && r.data.item.id))) || null;
+          if (newId) {
+            item.id = newId;
+            originalItemIds.value.add(newId);
+          } else {
+            // 接口未回传 id：标记已创建，避免重试时重复新建
+            item._created = true;
+          }
+        }
+        // 2) 删除用户在 Step 3 中删除的行
+        const currentItemIds = new Set(items.map((it) => it.id).filter(Boolean));
+        for (const origId of [...originalItemIds.value]) {
           if (!currentItemIds.has(origId)) {
-            await api.deleteReportItem(props.reportId, origId);
+            ensureOk(
+              await api.deleteReportItem(reportId, origId),
+              "删除报告条目失败",
+            );
+            originalItemIds.value.delete(origId);
           }
         }
-        // 将 Step 3 中手动编辑的结果逐条 PUT 回服务器
-        for (const item of parsedItems.value) {
+        // 3) 将 Step 3 中手动编辑的结果逐条 PUT 回服务器
+        for (const item of items) {
           if (item.id) {
-            await api.updateReportItem(props.reportId, item.id, {
-              test_item_name: item.test_item_name || "",
-              original_value: item.original_value || "",
-              original_unit: item.original_unit || "",
-              ref_interval_text: item.ref_interval_text || "",
-              flag: item.flag || "",
-            });
+            ensureOk(
+              await api.updateReportItem(reportId, item.id, itemPayload(item)),
+              "更新报告条目失败",
+            );
           }
         }
-        // 自动入库：匹配参考区间、计算提示符、更新状态为 imported
-        const importResult = await api.importReport(props.reportId);
-        if (importResult.code !== 0) {
-          alert("入库失败：" + (importResult.message || "未知错误"));
-          return;
+        // 4) 自动入库：匹配参考区间、计算提示符、更新状态为 imported
+        ensureOk(await api.importReport(reportId), "入库失败");
+        if (String(props.reportId) === String(reportId) && props.visible) {
+          emit("done", { reportId });
         }
-        emit("done", { reportId: props.reportId });
       } catch (e) {
-        alert("提交出错：" + e.message);
+        if (String(props.reportId) === String(reportId)) {
+          alert("提交失败，已中止入库（未执行导入）：" + (e.message || e));
+        }
       } finally {
         isLoading.value = false;
       }
@@ -1643,28 +1817,58 @@ const OCRMappingWizard = Vue.defineComponent({
 
     // ── 生命周期 ─────────────────────────────────────────
 
+    function resetAndLoad() {
+      // 重置所有状态，并释放上一份报告的 PDF
+      loadSeq++;
+      destroyPdf();
+      step.value = 1;
+      selectionRect.value = null;
+      parsedItems.value = [];
+      originalItemIds.value = new Set();
+      undoStack.value = [];
+      redoStack.value = [];
+      selectedRows.value = new Set();
+      editingCell.value = null;
+      splitBar.value.show = false;
+      headerCandidates.value = [];
+      columnMappings.value = [];
+      externalDate.value = "";
+      imageError.value = "";
+      loadError.value = "";
+      loadedImage = null;
+      imgNaturalW = 0;
+      imgNaturalH = 0;
+      apiBlocksReady = false;
+      ocrBlocks.value = [];
+      autoRegion.value = null;
+      isDragging = false;
+      // PDF 模式：跳过图片加载，直接用块分布图作远块背景
+      imgLoaded = isPdf.value;
+      noPositionMode.value = false;
+      loadBlocks();
+    }
+
     Vue.watch(
       () => props.visible,
-      async (v) => {
+      (v) => {
         if (v) {
-          // 重置所有状态
-          step.value = 1;
-          selectionRect.value = null;
-          parsedItems.value = [];
-          undoStack.value = [];
-          redoStack.value = [];
-          headerCandidates.value = [];
-          columnMappings.value = [];
-          externalDate.value = "";
-          loadedImage = null;
-          apiBlocksReady = false;
-          ocrBlocks.value = [];
-          autoRegion.value = null;
-          // PDF 模式：跳过图片加载，直接用块分布图作远块背景
-          imgLoaded = isPdf.value;
-          noPositionMode.value = false;
-          loadBlocks();
+          resetAndLoad();
+        } else {
+          // 关闭：作废在途请求并销毁 PDF，旧响应不得回写
+          loadSeq++;
+          destroyPdf();
+          isDragging = false;
+          blocksLoading.value = false;
+          pdfLoading.value = false;
         }
+      },
+    );
+
+    // 打开状态下切换到另一份报告：同样重置并重新加载
+    Vue.watch(
+      () => props.reportId,
+      () => {
+        if (props.visible) resetAndLoad();
       },
     );
 
@@ -1681,11 +1885,29 @@ const OCRMappingWizard = Vue.defineComponent({
       }
     });
 
+    // 窗口尺寸变化：按新容器尺寸重算 canvas 缓冲区与缩放并重绘
+    let resizeRaf = 0;
+    function onWindowResize() {
+      if (!props.visible || resizeRaf) return;
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = 0;
+        if (!props.visible) return;
+        if (step.value === 1) drawCanvasWhenReady();
+        else if (step.value === 2) drawPreviewCanvas();
+      });
+    }
+
     Vue.onMounted(() => {
       document.addEventListener("keydown", onKeyDown);
+      window.addEventListener("resize", onWindowResize);
+      if (props.visible && props.reportId) resetAndLoad();
     });
     Vue.onUnmounted(() => {
       document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onWindowResize);
+      if (resizeRaf) cancelAnimationFrame(resizeRaf);
+      loadSeq++;
+      destroyPdf();
     });
 
     return {
@@ -1705,6 +1927,8 @@ const OCRMappingWizard = Vue.defineComponent({
       selectionRect,
       blocksLoading,
       imageError,
+      loadError,
+      templateSaving,
       pdfLoading,
       headerCandidates,
       columnMappings,
@@ -1727,6 +1951,9 @@ const OCRMappingWizard = Vue.defineComponent({
       onMouseDown,
       onMouseMove,
       onMouseUp,
+      onTouchStart,
+      onTouchMove,
+      onTouchEnd,
       goStep2,
       // Step 2
       onMappingChange,

@@ -1,0 +1,51 @@
+# LabTrace CI
+# 注意：本仓库同时推送到 GitHub 与 Codeup，GitHub Actions 只在 GitHub 上生效；
+# Codeup 侧没有等价流水线，推送前请本地跑 make lint && make test。
+name: CI
+
+on:
+  push:
+    branches: [main, develop, release]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: Go vet & test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # go-sqlite3 需要 CGO，ubuntu runner 自带 gcc
+      - name: gofmt check
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "以下文件未 gofmt："
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: go vet
+        run: CGO_ENABLED=1 go vet ./...
+      - name: go test
+        run: CGO_ENABLED=1 go test ./...
+
+  js:
+    name: JS syntax check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: node --check web/js
+        run: |
+          fail=0
+          for f in $(find web/js -name '*.js' | sort); do
+            node --check "$f" || fail=1
+          done
+          exit $fail

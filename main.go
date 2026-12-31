@@ -4,13 +4,17 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
+	"labtrace/internal/appconst"
 	"labtrace/internal/config"
 	"labtrace/internal/database"
 	"labtrace/internal/handlers"
@@ -27,7 +31,8 @@ var (
 )
 
 func main() {
-	// Load config
+	handlers.Version = version
+
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("Config error: %v", err)
@@ -45,33 +50,60 @@ func main() {
 	services.SetOCRQuotaMonthly(cfg.OCRQuotaMonthly)
 
 	// Backfill test_item_id on existing report_items
-	if n := services.BackfillTestItemIDs(); n > 0 {
+	if n, err := services.BackfillTestItemIDsE(); err != nil {
+		log.Printf("Backfill test_item_id warning: %v", err)
+	} else if n > 0 {
 		fmt.Printf("Backfilled test_item_id for %d report items\n", n)
 	}
 
-	fmt.Printf("LabTrace %s (built %s) starting on :%s (db: %s)\n", version, buildTime, cfg.Port, cfg.DBPath)
-
-	// Ensure vendor libraries are available locally (with fallback to cached versions)
-	vendorDir := filepath.Join("web", "vendor")
-	if downloaded, err := services.EnsureVendorLibraries(vendorDir, services.DefaultVendorLibraries, 30*time.Second); err != nil {
-		log.Printf("Vendor library warning: %v", err)
-	} else if len(downloaded) > 0 {
-		log.Printf("Downloaded vendor libraries: %v", downloaded)
+	addr := net.JoinHostPort(cfg.Host, cfg.Port)
+	fmt.Printf("LabTrace %s (built %s) starting on http://%s (db: %s)\n", version, buildTime, addr, cfg.DBPath)
+	if !cfg.IsLoopback() {
+		log.Printf("============================================================")
+		log.Printf("警告: HOST=%s 不是回环地址！本服务没有登录认证，", cfg.Host)
+		log.Printf("同一网络内的任何设备都能读写全部医疗数据、导出/覆盖整库。")
+		log.Printf("如非确有需要，请改回 HOST=127.0.0.1。")
+		log.Printf("============================================================")
 	}
 
-	// Gin router
+	// Vendor libraries are checked in the background: a slow or unreachable
+	// CDN must not block startup. Local copies already in web/vendor are
+	// served as-is; failures only log a warning.
+	go func() {
+		vendorDir := filepath.Join("web", "vendor")
+		downloaded, err := services.EnsureVendorLibraries(vendorDir, services.DefaultVendorLibraries, 30*time.Second)
+		if err != nil {
+			log.Printf("Vendor library warning: %v", err)
+		} else if len(downloaded) > 0 {
+			log.Printf("Downloaded vendor libraries: %v", downloaded)
+		}
+	}()
+
 	r := gin.Default()
-	r.MaxMultipartMemory = 32 << 20 // 限制上传文件大小为 32MB
+	// 本服务不部署在可信反向代理之后：不信任任何代理头，
+	// ClientIP 只取 TCP 对端，X-Forwarded-For 无法伪造绕过限流。
+	if err := r.SetTrustedProxies(nil); err != nil {
+		log.Fatalf("SetTrustedProxies error: %v", err)
+	}
+	// multipart 内存阈值（超限落临时盘）；真正的大小上限由 BodyLimit 强制。
+	r.MaxMultipartMemory = appconst.MaxUploadSize
+	if cfg.IsLoopback() {
+		// 防 DNS rebinding：回环模式下 Host 头必须是回环名。
+		r.Use(middleware.HostGuard())
+	}
 	r.Use(middleware.CORS())
+	r.Use(middleware.BodyLimit())
 
 	// CSRF token endpoint (expose token to frontend)
 	r.GET("/api/csrf-token", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"code": 0, "message": "ok", "data": gin.H{"token": middleware.GetCSRFToken()}})
 	})
 
-	// Serve web frontend
-	r.Static("/web", "./web")
-	r.Static("/vendor", "./web/vendor")
+	// Serve web frontend (no directory listing)
+	r.GET("/web/*filepath", serveStaticNoList("web"))
+	r.HEAD("/web/*filepath", serveStaticNoList("web"))
+	r.GET("/vendor/*filepath", serveStaticNoList(filepath.Join("web", "vendor")))
+	r.HEAD("/vendor/*filepath", serveStaticNoList(filepath.Join("web", "vendor")))
 	r.StaticFile("/", "./web/index.html")
 	r.StaticFile("/api.html", "./web/api.html")
 
@@ -79,6 +111,18 @@ func main() {
 	v1 := r.Group("/api/v1")
 	v1.Use(middleware.RateLimiter())
 	v1.Use(middleware.CSRF())
+	// 备份恢复换库期间持数据库写锁；普通请求持读锁与之互斥，避免
+	// 恢复窗口里请求访问正在替换的全局 DB。备份导入/导出自身管理
+	// 锁（导出读锁、导入写锁），跳过以免同 goroutine 重入死锁。
+	v1.Use(func(c *gin.Context) {
+		if c.Request.URL.Path == "/api/v1/backups/import" || c.Request.URL.Path == "/api/v1/backups/export" {
+			c.Next()
+			return
+		}
+		release := database.AcquireRead()
+		defer release()
+		c.Next()
+	})
 	{
 		v1.GET("/ping", handlers.Ping)
 
@@ -129,6 +173,8 @@ func main() {
 		v1.GET("/reports", handlers.ListReports)
 		v1.GET("/reports/:id", handlers.GetReport)
 		v1.PUT("/reports/:id", handlers.UpdateReport)
+		v1.DELETE("/reports/:id", handlers.DeleteReport)
+		v1.POST("/reports/:id/items", handlers.CreateReportItem)
 		v1.PUT("/reports/:id/items/:itemId", handlers.UpdateReportItem)
 		v1.DELETE("/reports/:id/items/:itemId", handlers.DeleteReportItem)
 		v1.POST("/reports/:id/confirm", handlers.ConfirmReport)
@@ -192,17 +238,19 @@ func main() {
 		v1.POST("/batch/imaging/confirm", handlers.ConfirmBatchImagingImport)
 	}
 
-	// Graceful shutdown
 	srv := &http.Server{
-		Addr:    ":" + cfg.Port,
-		Handler: r,
+		Addr:              addr,
+		Handler:           r,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       120 * time.Second,
+		WriteTimeout:      120 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	// 在主流程中监听信号，保证 Shutdown → Wait OCR → Stop audit → Close DB 的顺序执行
-	quit := make(chan os.Signal, 1)
+	quit := make(chan os.Signal, 2)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 
-	// HTTP server 在独立 goroutine 中运行
 	serverErr := make(chan error, 1)
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -210,28 +258,64 @@ func main() {
 		}
 	}()
 
-	// 阻塞等待信号或 server 异常退出
+	exitCode := 0
 	select {
 	case sig := <-quit:
-		fmt.Printf("\nReceived signal %v, shutting down...\n", sig)
+		fmt.Printf("\nReceived signal %v, shutting down... (再次发送信号将强制退出)\n", sig)
+		// 第二个信号强制退出，避免关停流程挂死时无路可走。
+		go func() {
+			<-quit
+			log.Printf("收到第二个信号，强制退出")
+			os.Exit(130)
+		}()
 	case err := <-serverErr:
 		log.Printf("Server error: %v", err)
-		// 即便 server 异常退出，也要尽力把后台任务与资源收尾
+		exitCode = 1
 	}
 
 	// 1) 停止接收新 HTTP 请求，等待在途请求结束
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Printf("Server shutdown error: %v", err)
 	}
+	cancel()
 
-	// 2) 等待所有后台 OCR goroutine 完成，避免写库被中途打断
-	handlers.OCRWaitGroup.Wait()
+	// 2) 拒绝新 OCR 任务并等待后台 OCR 完成（带超时，防 Recognize 挂死）
+	if !handlers.ShutdownOCRTasks(60 * time.Second) {
+		log.Printf("警告: 后台 OCR 任务在 60 秒内未完成，继续关停（相关报告将停留在 processing 状态）")
+	}
 
-	// 3) 关闭审计日志 worker，把缓冲区剩余日志落库
+	// 3) 关闭审计日志 worker，等待缓冲区剩余日志落库
 	services.StopAuditWorker()
 
-	// 4) 关闭数据库连接（defer database.Close() 也会执行，这里显式调用以明确顺序）
+	// 4) 关闭数据库连接
 	database.Close()
+
+	if exitCode != 0 {
+		os.Exit(exitCode)
+	}
+}
+
+// serveStaticNoList serves files under root without directory listing and
+// without allowing path traversal outside root.
+func serveStaticNoList(root string) gin.HandlerFunc {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		log.Fatalf("static root %s: %v", root, err)
+	}
+	return func(c *gin.Context) {
+		rel := path.Clean("/" + c.Param("filepath"))
+		full := filepath.Join(absRoot, filepath.FromSlash(rel))
+		if full != absRoot && !strings.HasPrefix(full, absRoot+string(os.PathSeparator)) {
+			c.AbortWithStatus(http.StatusForbidden)
+			return
+		}
+		info, err := os.Stat(full)
+		if err != nil || info.IsDir() {
+			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.File(full)
+	}
 }

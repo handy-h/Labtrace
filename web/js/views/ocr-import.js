@@ -40,8 +40,8 @@ const OCRImportView = Vue.defineComponent({
         <div class="form-group">
           <label class="form-label">文件</label>
           <input type="file" @change="onFileChange" accept="image/*,.pdf" multiple class="text-sm">
-          <div v-if="selectedFiles.length > 1" class="flex flex-col gap-1 mt-1" style="max-height: 6rem; overflow-y: auto; font-size: 0.75rem">
-            <div v-for="(f, i) in selectedFiles" :key="i" class="flex items-center gap-2">
+          <div v-if="selectedFiles.length >= 1" class="flex flex-col gap-1 mt-1" style="max-height: 6rem; overflow-y: auto; font-size: 0.75rem">
+            <div v-for="(f, i) in selectedFiles" :key="f.name + '-' + f.size + '-' + i" class="flex items-center gap-2">
               <span style="color: var(--color-text-muted)">#{{i + 1}}</span>
               <span class="truncate" style="max-width: 14rem">{{ f.name }}</span>
               <span style="color: var(--color-text-muted)">{{ (f.size / 1024).toFixed(0) }}KB</span>
@@ -69,8 +69,8 @@ const OCRImportView = Vue.defineComponent({
         <div class="form-group">
           <label class="form-label">文件</label>
           <input type="file" @change="onFileChange" accept="image/*,.pdf" multiple class="text-sm">
-          <div v-if="selectedFiles.length > 1" class="flex flex-col gap-1 mt-1" style="max-height: 6rem; overflow-y: auto; font-size: 0.75rem">
-            <div v-for="(f, i) in selectedFiles" :key="i" class="flex items-center gap-2">
+          <div v-if="selectedFiles.length >= 1" class="flex flex-col gap-1 mt-1" style="max-height: 6rem; overflow-y: auto; font-size: 0.75rem">
+            <div v-for="(f, i) in selectedFiles" :key="f.name + '-' + f.size + '-' + i" class="flex items-center gap-2">
               <span style="color: var(--color-text-muted)">#{{i + 1}}</span>
               <span class="truncate" style="max-width: 14rem">{{ f.name }}</span>
               <span style="color: var(--color-text-muted)">{{ (f.size / 1024).toFixed(0) }}KB</span>
@@ -81,6 +81,8 @@ const OCRImportView = Vue.defineComponent({
         <button @click="upload" class="btn btn-primary" :disabled="uploading || batchUploading">{{ batchUploading ? '正在上传 (' + (batchCurrent + 1) + '/' + batchQueue.length + ')' : uploading ? '上传中...' : '上传' }}</button>
       </div>
     </div>
+
+    <div v-if="listError" class="card" style="margin-top: var(--card-gap); color: var(--color-danger)">{{ listError }} <button @click="retryLoad" class="btn-ghost">重试</button></div>
 
     <!-- 报告列表 - 实验室检查 -->
     <div v-if="labReports.length && form.report_category === 'lab'" class="card" style="margin-top: var(--card-gap)">
@@ -104,8 +106,8 @@ const OCRImportView = Vue.defineComponent({
         <template #cell-actions="{ row }">
           <button @click="viewReport(row.id)" class="btn-ghost">查看</button>
           <button v-if="row.ocr_status==='review'" @click="openMappingWizard(row)" class="btn-ghost info">自定义映射</button>
-          <button v-if="row.ocr_status==='review'" @click="doImport(row.id)" class="btn-ghost success">入库</button>
-          <button v-if="row.ocr_status!=='processing'" @click="doReOCR(row.id)" class="btn-ghost warning">重新识别</button>
+          <button v-if="row.ocr_status==='review'" @click="doImport(row.id, row)" :disabled="isBusy('lab-' + row.id)" class="btn-ghost success">入库</button>
+          <button v-if="row.ocr_status!=='processing'" @click="doReOCR(row.id)" :disabled="isBusy('lab-' + row.id)" class="btn-ghost warning">重新识别</button>
         </template>
       </data-table>
     </div>
@@ -142,8 +144,8 @@ const OCRImportView = Vue.defineComponent({
         <template #cell-actions="{ row }">
           <button @click="viewImagingReport(row.id)" class="btn-ghost">查看</button>
           <button v-if="row.ocr_status==='review'" @click="openImagingMappingWizard(row)" class="btn-ghost info">自定义映射</button>
-          <button v-if="row.ocr_status==='review'" @click="doImportImaging(row.id)" class="btn-ghost success">入库</button>
-          <button v-if="row.ocr_status!=='processing'" @click="doReOCRImaging(row.id)" class="btn-ghost warning">重新识别</button>
+          <button v-if="row.ocr_status==='review'" @click="doImportImaging(row.id)" :disabled="isBusy('imaging-' + row.id)" class="btn-ghost success">入库</button>
+          <button v-if="row.ocr_status!=='processing'" @click="doReOCRImaging(row.id)" :disabled="isBusy('imaging-' + row.id)" class="btn-ghost warning">重新识别</button>
         </template>
       </data-table>
     </div>
@@ -156,7 +158,7 @@ const OCRImportView = Vue.defineComponent({
           <h2 class="modal-title" style="margin-bottom: 0">报告详情 #{{selectedReport.id}} <span :class="statusClass(selectedReport.ocr_status)">({{statusText(selectedReport.ocr_status)}})</span></h2>
           <span class="text-xs" style="color: var(--color-text-muted)">点击单元格即可编辑</span>
           <div class="flex gap-2">
-            <button v-if="selectedReport.ocr_status === 'review'" @click="doConfirm(selectedReport.id)"
+            <button v-if="selectedReport.ocr_status === 'review'" @click="doConfirm(selectedReport.id)" :disabled="isBusy('lab-' + selectedReport.id)"
                     class="btn btn-primary btn-sm" style="background: var(--color-warning); border-color: var(--color-warning)">确认核效</button>
             <button @click="closeReport" class="btn btn-secondary btn-sm">关闭</button>
           </div>
@@ -168,12 +170,12 @@ const OCRImportView = Vue.defineComponent({
           <div class="relative overflow-auto" style="width: 45%" ref="imageContainer">
             <img :src="reportImageUrl" ref="imageEl" v-if="reportImageUrl && !isPdf"
                  :style="zoomLevel > 1 ? { width: 'auto', maxWidth: 'none' } : { maxWidth: '100%' }"
-                 style="border: 1px solid var(--table-border)" @load="onImageLoad">
+                 style="border: 1px solid var(--table-border); display: block" @load="onImageLoad">
             <embed :src="reportImageUrl" v-if="reportImageUrl && isPdf"
                    type="application/pdf" class="w-full" style="height: 100%; min-height: 100%; border: none">
             <div v-if="highlightRect && !isPdf" class="highlight-breathe absolute pointer-events-none border-2 border-blue-500 rounded"
                  :style="highlightStyle"></div>
-            <canvas v-if="highlightRect && magnifierReady && !isPdf" ref="magnifier"
+            <canvas v-if="highlightRect && !isPdf" ref="magnifier"
                     class="absolute pointer-events-none border-2 border-blue-400 rounded shadow-lg"
                     :style="magnifierStyle" width="120" height="80"></canvas>
           </div>
@@ -270,7 +272,7 @@ const OCRImportView = Vue.defineComponent({
             <span :class="statusClass(selectedImagingReport.ocr_status)">({{statusText(selectedImagingReport.ocr_status)}})</span>
           </h2>
           <div class="flex gap-2">
-            <button v-if="selectedImagingReport.ocr_status === 'review'" @click="doImportImaging(selectedImagingReport.id)"
+            <button v-if="selectedImagingReport.ocr_status === 'review'" @click="doImportImaging(selectedImagingReport.id)" :disabled="isBusy('imaging-' + selectedImagingReport.id)"
                     class="btn btn-primary btn-sm" style="background: var(--color-success); border-color: var(--color-success)">确认入库</button>
             <button @click="closeImagingReport" class="btn btn-secondary btn-sm">关闭</button>
           </div>
@@ -345,7 +347,7 @@ const OCRImportView = Vue.defineComponent({
     </div>
 
     <!-- 批量上传队列 -->
-    <div class="fixed bottom-3 left-3 z-50 card"
+    <div class="fixed bottom-3 right-3 z-50 card"
          v-if="batchQueue.length > 0"
          style="padding: 0.6rem 1rem; font-size: 0.75rem; min-width: 14rem; max-width: 20rem">
       <div class="flex items-center justify-between mb-1">
@@ -356,7 +358,7 @@ const OCRImportView = Vue.defineComponent({
         <div class="progress-bar-fill bg-blue-500" :style="{ width: batchPct + '%' }"></div>
       </div>
       <div style="max-height: 5rem; overflow-y: auto">
-        <div v-for="item in batchQueue" :key="item.file.name" class="flex items-center gap-2" style="padding: 1px 0">
+        <div v-for="(item, qi) in batchQueue" :key="qi" class="flex items-center gap-2" style="padding: 1px 0">
           <span v-if="item.status === 'done'" style="color: var(--color-success)">&#10003;</span>
           <span v-else-if="item.status === 'error'" style="color: var(--color-danger)">&#10007;</span>
           <span v-else-if="item.status === 'uploading'" style="color: var(--color-warning)">&#9679;</span>
@@ -405,7 +407,7 @@ const OCRImportView = Vue.defineComponent({
         </label>
         <div class="modal-footer">
           <button @click="showLinkModal=false" class="btn btn-secondary">取消</button>
-          <button @click="doLinkItem" :disabled="!linkSelectedId"
+          <button @click="doLinkItem" :disabled="!linkSelectedId || isBusy('link')"
                   class="btn btn-primary" :class="{ 'opacity-50': !linkSelectedId }">关联</button>
         </div>
       </div>
@@ -440,26 +442,23 @@ const OCRImportView = Vue.defineComponent({
     const editingItemId = Vue.ref(null);
     const editForm = Vue.ref({ test_item_name: "", original_value: "", original_unit: "", ref_interval_text: "", flag: "" });
     const imagingEditForm = Vue.ref({ exam_item_name: "", inspect_no: "", exam_site: "", exam_description: "", diagnosis_result: "" });
-    const isPdf = Vue.computed(() => {
-      if (!selectedReport.value || !selectedReport.value.file_path) return false;
-      return selectedReport.value.file_path.toLowerCase().endsWith(".pdf");
-    });
-    const isImagingPdf = Vue.computed(() => {
-      if (!selectedImagingReport.value || !selectedImagingReport.value.file_path) return false;
-      return selectedImagingReport.value.file_path.toLowerCase().endsWith(".pdf");
-    });
+    const isPdf = Vue.computed(() => !!(selectedReport.value && selectedReport.value.file_path && selectedReport.value.file_path.toLowerCase().endsWith(".pdf")));
+    const isImagingPdf = Vue.computed(() => !!(selectedImagingReport.value && selectedImagingReport.value.file_path && selectedImagingReport.value.file_path.toLowerCase().endsWith(".pdf")));
     const zoomLevel = Vue.ref(1);
     const quota = Vue.ref(null);
-    const highlightRect = Vue.ref(null);
+    const listError = Vue.ref("");
+    const highlightRaw = Vue.ref(null);   // OCR 原图坐标 bbox
+    const imageSize = Vue.ref(null);      // {clientWidth,clientHeight,naturalWidth,naturalHeight,offsetLeft,offsetTop}
     const magnifierReady = Vue.ref(false);
     const imageEl = Vue.ref(null);
     const imagingEl = Vue.ref(null);
     const magnifier = Vue.ref(null);
     const editInput = Vue.ref(null);
-    let selectedFiles = [];
+    const selectedFiles = Vue.ref([]);
     const batchQueue = Vue.ref([]);
     const batchUploading = Vue.ref(false);
     const batchCurrent = Vue.ref(0);
+    const busy = Vue.ref({});
 
     const reportListColumns = [
       { key: 'id', label: 'ID', align: 'center' },
@@ -470,7 +469,6 @@ const OCRImportView = Vue.defineComponent({
       { key: 'ocr_status', label: '状态', align: 'center' },
       { key: 'actions', label: '操作', align: 'center', width: '16rem' },
     ];
-
     const imagingReportListColumns = [
       { key: 'id', label: 'ID', align: 'center' },
       { key: 'subject_name', label: '受检者', align: 'center' },
@@ -484,7 +482,6 @@ const OCRImportView = Vue.defineComponent({
       { key: 'actions', label: '操作', align: 'center', width: '12rem' },
     ];
 
-    // 关联项目
     const showLinkModal = Vue.ref(false);
     const linkingItem = Vue.ref(null);
     const linkSearch = Vue.ref('');
@@ -493,240 +490,372 @@ const OCRImportView = Vue.defineComponent({
     const linkSelectedId = Vue.ref(null);
     const linkCreateAlias = Vue.ref(true);
 
+    const wizardVisible = Vue.ref(false);
+    const wizardReportId = Vue.ref(null);
+    const wizardHospitalId = Vue.ref(null);
+    const wizardImageUrl = Vue.ref("");
+    const wizardFilePath = Vue.ref("");
+    const imagingWizardVisible = Vue.ref(false);
+    const imagingWizardReportId = Vue.ref(null);
+    const imagingWizardHospitalId = Vue.ref(null);
+    const imagingWizardImageUrl = Vue.ref("");
+    const imagingWizardFilePath = Vue.ref("");
+
     const currentSubjectId = Vue.inject("currentSubjectId", null);
+    if (currentSubjectId) {
+      Vue.watch(currentSubjectId, (id) => { form.value.subject_id = id || ""; }, { immediate: true });
+    }
+
+    // ---- 通用：错误提示 / 防重复 / 竞态序号 / 待保存编辑 ----
+    function errMsg(e, fallback) { return (e && e.message) || fallback || "未知错误"; }
+    function notifyOnce(prefix, e) {
+      if (e && e._notified) return;
+      if (e && typeof e === "object") e._notified = true;
+      alert(prefix + "：" + errMsg(e));
+    }
+    function normalizeList(r) {
+      if (!r) return null;
+      const d = r.data;
+      if (Array.isArray(d)) return d;
+      if (d && Array.isArray(d.items)) return d.items;
+      if (d && Array.isArray(d.list)) return d.list;
+      return [];
+    }
+    function isBusy(key) { return !!busy.value[key]; }
+    async function runBusy(key, fn) {
+      if (busy.value[key]) return;
+      busy.value = { ...busy.value, [key]: true };
+      try { return await fn(); }
+      finally { const b = { ...busy.value }; delete b[key]; busy.value = b; }
+    }
+    let labSeq = 0, imagingSeq = 0, quotaSeq = 0, viewSeq = 0, imagingViewSeq = 0, metaSeq = 0, linkSeq = 0;
+    const pendingSaves = new Set();       // {key, promise}，key 形如 "lab:12"
+    const pendingSaveByDedupe = new Map();
+    function trackSave(key, promise) {
+      const entry = { key, promise };
+      pendingSaves.add(entry);
+      promise.then(() => pendingSaves.delete(entry), () => pendingSaves.delete(entry));
+      return promise;
+    }
+    // 相同目标+相同内容的并发保存只发一次（blur 保存与入库前 flush 会撞车）
+    function dedupedSave(key, dedupeKey, makePromise) {
+      const existing = pendingSaveByDedupe.get(dedupeKey);
+      if (existing) return existing;
+      const promise = trackSave(key, makePromise());
+      pendingSaveByDedupe.set(dedupeKey, promise);
+      promise.then(() => pendingSaveByDedupe.delete(dedupeKey), () => pendingSaveByDedupe.delete(dedupeKey));
+      return promise;
+    }
+    async function awaitPendingSaves(key) {
+      const ps = [...pendingSaves].filter((e) => e.key === key).map((e) => e.promise);
+      if (!ps.length) return;
+      const results = await Promise.allSettled(ps);
+      const bad = results.find((r) => r.status === "rejected");
+      if (bad) throw bad.reason;
+    }
+    function saveItem(reportId, itemId, data) {
+      return dedupedSave("lab:" + reportId, "item:" + reportId + ":" + itemId + ":" + JSON.stringify(data),
+        () => api.updateReportItem(reportId, itemId, data));
+    }
+    function saveCategoryRaw(reportId, categories) {
+      return dedupedSave("lab:" + reportId, "cat:" + reportId + ":" + categories,
+        () => api.updateReport(reportId, { categories }));
+    }
+    function saveImagingRaw(reportId, data) {
+      return dedupedSave("imaging:" + reportId, "imaging:" + reportId + ":" + JSON.stringify(data),
+        () => api.updateImagingReport(reportId, data));
+    }
+    // 入库/确认前：把当前正在编辑的行与分类真正落库，并等待该报告全部待保存编辑；任一失败抛错中止
+    async function flushEditsFor(reportId) {
+      if (selectedReport.value && selectedReport.value.id === reportId) {
+        if (editingItemId.value) {
+          flushEditFormToLocal();
+          const item = (selectedReport.value.items || []).find((it) => it.id === editingItemId.value);
+          if (item) { await saveItem(reportId, item.id, { ...editForm.value }); editingItemId.value = null; }
+        }
+        await saveCategoryRaw(reportId, selectedReport.value.categories || "");
+      }
+      await awaitPendingSaves("lab:" + reportId);
+    }
+    async function flushImagingEditsFor(reportId) {
+      if (selectedImagingReport.value && selectedImagingReport.value.id === reportId) {
+        await saveImagingRaw(reportId, { ...imagingEditForm.value });
+      }
+      await awaitPendingSaves("imaging:" + reportId);
+    }
 
     Vue.onMounted(() => {
-      api.listSubjects(null, _ctrl.signal).then((r) => { if (r && r.data) subjects.value = r.data; });
-      api.listHospitals(_ctrl.signal).then((r) => { if (r && r.data) hospitals.value = r.data; });
-      api.listImagingReportTypes(_ctrl.signal).then((r) => { if (r && r.data) imagingTypes.value = r.data; });
+      loadMeta();
       loadLabReports();
       loadImagingReports();
       loadQuota();
       document.addEventListener("keydown", onKeyDown);
+      window.addEventListener("resize", onWindowResize);
     });
+    Vue.onUnmounted(() => {
+      document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onWindowResize);
+      labSeq++; imagingSeq++; quotaSeq++; viewSeq++; imagingViewSeq++; metaSeq++; linkSeq++;
+      _ctrl.abort();
+    });
+    function onWindowResize() { updateImageSize(); }
 
-    Vue.onUnmounted(() => { document.removeEventListener("keydown", onKeyDown); _ctrl.abort(); });
-
-    if (currentSubjectId) {
-      Vue.watch(currentSubjectId, (id) => { if (id) form.value.subject_id = id; });
+    async function loadMeta() {
+      const seq = ++metaSeq;
+      const jobs = [
+        ["受检者", api.listSubjects(null, _ctrl.signal), (v) => { subjects.value = v; }],
+        ["医院", api.listHospitals(_ctrl.signal), (v) => { hospitals.value = v; }],
+        ["影像类型", api.listImagingReportTypes(_ctrl.signal), (v) => { imagingTypes.value = v; }],
+      ];
+      const failed = [];
+      await Promise.all(jobs.map(async ([label, promise, apply]) => {
+        try { const r = await promise; if (seq !== metaSeq || !r) return; apply(normalizeList(r)); }
+        catch (e) { failed.push(label + "加载失败：" + errMsg(e)); }
+      }));
+      if (seq === metaSeq && failed.length) listError.value = failed.join("；");
     }
+    function retryLoad() { listError.value = ""; loadMeta(); loadLabReports(); loadImagingReports(); loadQuota(); }
 
     function onReportCategoryChange() {
-      selectedFiles = [];
-      if (form.value.report_category === 'lab') {
-        loadLabReports();
-      } else {
-        loadImagingReports();
-      }
+      selectedFiles.value = [];
+      clearFileInput();
+      if (form.value.report_category === 'lab') loadLabReports(); else loadImagingReports();
     }
-
     function getImagingTypeName(code) {
       const type = imagingTypes.value.find(t => t.code === code);
       return type ? type.name : code;
     }
 
-    function loadLabReports() { api.listReports({ ocr_status: "" }).then((r) => { if (r.data) labReports.value = r.data; }); }
-    function loadImagingReports() { api.listImagingReports({}).then((r) => { if (r.data) imagingReports.value = r.data; }); }
-    
+    async function loadLabReports() {
+      const seq = ++labSeq;
+      try {
+        const r = await api.listReports({ ocr_status: "", page: 1, page_size: 100 });
+        if (seq !== labSeq || !r) return;
+        labReports.value = normalizeList(r);
+        listError.value = "";
+      } catch (e) { if (seq === labSeq) listError.value = "实验室报告列表加载失败：" + errMsg(e) + "（下方仍为上次数据）"; }
+    }
+    async function loadImagingReports() {
+      const seq = ++imagingSeq;
+      try {
+        const r = await api.listImagingReports({ page: 1, page_size: 100 });
+        if (seq !== imagingSeq || !r) return;
+        imagingReports.value = normalizeList(r);
+        listError.value = "";
+      } catch (e) { if (seq === imagingSeq) listError.value = "影像报告列表加载失败：" + errMsg(e) + "（下方仍为上次数据）"; }
+    }
+    async function loadQuota() {
+      const seq = ++quotaSeq;
+      try {
+        const r = await api.getOCRQuota();
+        if (seq !== quotaSeq || !r) return;
+        if (r.data) quota.value = r.data;
+      } catch (e) { if (seq === quotaSeq) listError.value = "OCR 配额加载失败：" + errMsg(e); }
+    }
+
     function onFileChange(e) {
-      selectedFiles = Array.from(e.target.files || []);
+      selectedFiles.value = Array.from(e.target.files || []);
       if (!batchUploading.value) { batchQueue.value = []; batchCurrent.value = 0; }
     }
-    function removeFile(index) { selectedFiles.splice(index, 1); }
-    function clearFileInput() { const input = document.querySelector('input[type="file"]'); if (input) input.value = ''; }
+    function removeFile(index) { selectedFiles.value.splice(index, 1); if (!selectedFiles.value.length) clearFileInput(); }
+    function clearFileInput() { document.querySelectorAll('input[type="file"]').forEach((input) => { input.value = ''; }); }
+
     async function upload() {
-      if (!selectedFiles.length || !form.value.subject_id) return alert("请选择文件和受检者");
-      // 影像类型为可选，不强制校验
-      
-      const formSnapshot = { ...form.value };
-      if (selectedFiles.length === 1) {
-        uploading.value = true;
+      if (uploading.value || batchUploading.value) return;
+      if (!selectedFiles.value.length || !form.value.subject_id) return alert("请选择文件和受检者");
+      const files = [...selectedFiles.value];
+      const snap = { ...form.value };
+      const makeFd = (file) => {
         const fd = new FormData();
-        fd.append("file", selectedFiles[0]);
-        fd.append("subject_id", formSnapshot.subject_id);
-        fd.append("hospital_id", formSnapshot.hospital_id);
-        fd.append("sample_date", formSnapshot.sample_date);
-        
-        if (formSnapshot.report_category === 'lab') {
-          const r = await api.ocrUpload(fd);
-          uploading.value = false;
-          if (r.code === 0) { alert("上传成功，OCR识别中"); loadLabReports(); } else alert(r.message);
-        } else {
-          fd.append("report_type", formSnapshot.report_type);
-          const r = await api.uploadImagingReport(fd);
-          uploading.value = false;
-          if (r.code === 0) { alert("上传成功，OCR识别中"); loadImagingReports(); } else alert(r.message);
-        }
-        clearFileInput(); selectedFiles = [];
+        fd.append("file", file);
+        fd.append("subject_id", snap.subject_id);
+        fd.append("hospital_id", snap.hospital_id);
+        fd.append("sample_date", snap.sample_date);
+        if (snap.report_category !== 'lab') fd.append("report_type", snap.report_type);
+        return fd;
+      };
+      const doUpload = (file) => snap.report_category === 'lab' ? api.ocrUpload(makeFd(file)) : api.uploadImagingReport(makeFd(file));
+      const reload = () => { if (snap.report_category === 'lab') loadLabReports(); else loadImagingReports(); loadQuota(); };
+
+      if (files.length === 1) {
+        uploading.value = true;
+        try {
+          const r = await doUpload(files[0]);
+          if (!r) return;
+          if (r.code !== 0) throw new Error(r.message || "上传失败");
+          alert("上传成功，OCR识别中");
+          selectedFiles.value = [];
+          clearFileInput();
+          reload();
+        } catch (e) { notifyOnce("上传失败", e); }
+        finally { uploading.value = false; }
         return;
       }
-      
+
       batchUploading.value = true;
       batchCurrent.value = 0;
-      batchQueue.value = selectedFiles.map(f => ({ file: f, status: 'pending', reportId: null, errorMsg: '' }));
-      for (let i = 0; i < batchQueue.value.length; i++) {
-        batchCurrent.value = i;
-        batchQueue.value[i].status = 'uploading';
-        const fd = new FormData();
-        fd.append("file", batchQueue.value[i].file);
-        fd.append("subject_id", formSnapshot.subject_id);
-        fd.append("hospital_id", formSnapshot.hospital_id);
-        fd.append("sample_date", formSnapshot.sample_date);
-        
-        let uploadApi;
-        if (formSnapshot.report_category === 'lab') {
-          uploadApi = api.ocrUpload(fd);
-        } else {
-          fd.append("report_type", formSnapshot.report_type);
-          uploadApi = api.uploadImagingReport(fd);
+      batchQueue.value = files.map(f => ({ file: f, status: 'pending', reportId: null, errorMsg: '' }));
+      try {
+        for (let i = 0; i < batchQueue.value.length; i++) {
+          batchCurrent.value = i;
+          batchQueue.value[i].status = 'uploading';
+          try {
+            const r = await doUpload(batchQueue.value[i].file);
+            if (!r) throw new Error("上传被取消");
+            if (r.code !== 0) throw new Error(r.message || "上传失败");
+            batchQueue.value[i].status = 'done';
+            batchQueue.value[i].reportId = r.data && r.data.report_id;
+          } catch (e) {
+            batchQueue.value[i].status = 'error';
+            batchQueue.value[i].errorMsg = errMsg(e, "网络错误");
+          }
         }
-        
-        try {
-          const r = await uploadApi;
-          if (r.code === 0) { batchQueue.value[i].status = 'done'; batchQueue.value[i].reportId = r.data.report_id; }
-          else { batchQueue.value[i].status = 'error'; batchQueue.value[i].errorMsg = r.message || "上传失败"; }
-        } catch (err) { batchQueue.value[i].status = 'error'; batchQueue.value[i].errorMsg = err.message || "网络错误"; }
-      }
-      batchUploading.value = false;
-      if (formSnapshot.report_category === 'lab') loadLabReports(); else loadImagingReports();
-      const doneCount = batchQueue.value.filter(x => x.status === 'done').length;
-      const failCount = batchQueue.value.filter(x => x.status === 'error').length;
-      let msg = `批量上传完成：${doneCount} 成功`;
-      if (failCount) msg += `，${failCount} 失败`;
-      alert(msg);
-      clearFileInput(); selectedFiles = [];
+        reload();
+        const doneCount = batchQueue.value.filter(x => x.status === 'done').length;
+        const failCount = batchQueue.value.filter(x => x.status === 'error').length;
+        alert(`批量上传完成：${doneCount} 成功` + (failCount ? `，${failCount} 失败（失败文件已保留，可重试）` : ""));
+        // 只保留失败文件供重试，成功的清掉
+        selectedFiles.value = batchQueue.value.filter(x => x.status === 'error').map(x => x.file);
+        clearFileInput();
+      } finally { batchUploading.value = false; }
     }
-    
-    function viewReport(id) {
-      api.getReport(id).then((r) => {
-        if (r.data) {
-          selectedReport.value = r.data;
-          reportImageUrl.value = api.getReportImage(r.data.id) + '?t=' + Date.now();
-          selectedRowIndex.value = -1;
-          editingItemId.value = null;
-          const lowConfItem = r.data.items && r.data.items.find((it) => it.confidence < 80);
-          if (lowConfItem) startEdit(lowConfItem, r.data.items.indexOf(lowConfItem));
-        }
-      });
+
+    async function viewReport(id) {
+      const seq = ++viewSeq;
+      try {
+        const r = await api.getReport(id);
+        if (seq !== viewSeq || !r || !r.data) return;
+        selectedReport.value = r.data;
+        reportImageUrl.value = api.getReportImage(r.data.id) + '?t=' + Date.now();
+        selectedRowIndex.value = -1;
+        editingItemId.value = null;
+        highlightRaw.value = null;
+        imageSize.value = null;
+        const items = r.data.items || [];
+        const lowConfItem = items.find((it) => it.confidence < 80);
+        if (lowConfItem) startEdit(lowConfItem, items.indexOf(lowConfItem));
+      } catch (e) { if (seq === viewSeq) notifyOnce("报告加载失败", e); }
     }
-    
-    function viewImagingReport(id) {
-      api.getImagingReport(id).then((r) => {
-        if (r.data) {
-          selectedImagingReport.value = r.data;
-          imagingImageUrl.value = api.getImagingReportImage(r.data.id) + '?t=' + Date.now();
-          imagingEditForm.value = {
-            exam_item_name: r.data.exam_item_name || "",
-            inspect_no: r.data.inspect_no || "",
-            exam_site: r.data.exam_site || "",
-            exam_description: r.data.exam_description || "",
-            diagnosis_result: r.data.diagnosis_result || "",
-          };
-        }
-      });
+    async function viewImagingReport(id) {
+      const seq = ++imagingViewSeq;
+      try {
+        const r = await api.getImagingReport(id);
+        if (seq !== imagingViewSeq || !r || !r.data) return;
+        selectedImagingReport.value = r.data;
+        imagingImageUrl.value = api.getImagingReportImage(r.data.id) + '?t=' + Date.now();
+        imagingEditForm.value = {
+          exam_item_name: r.data.exam_item_name || "",
+          inspect_no: r.data.inspect_no || "",
+          exam_site: r.data.exam_site || "",
+          exam_description: r.data.exam_description || "",
+          diagnosis_result: r.data.diagnosis_result || "",
+        };
+      } catch (e) { if (seq === imagingViewSeq) notifyOnce("影像报告加载失败", e); }
     }
-    
-    function closeReport() { selectedReport.value = null; editingItemId.value = null; selectedRowIndex.value = -1; }
-    function closeImagingReport() { selectedImagingReport.value = null; }
-    
+    function closeReport() { selectedReport.value = null; editingItemId.value = null; selectedRowIndex.value = -1; highlightRaw.value = null; magnifierReady.value = false; viewSeq++; }
+    function closeImagingReport() { selectedImagingReport.value = null; imagingViewSeq++; }
+
     function saveReportCategory() {
       if (!selectedReport.value) return;
-      api.updateReport(selectedReport.value.id, { categories: selectedReport.value.categories }).catch(() => {});
+      saveCategoryRaw(selectedReport.value.id, selectedReport.value.categories || "")
+        .catch((e) => notifyOnce("分类保存失败", e));
     }
-    
     function saveImagingReport() {
       if (!selectedImagingReport.value) return;
-      api.updateImagingReport(selectedImagingReport.value.id, imagingEditForm.value).then((r) => {
-        if (r.code !== 0) alert(r.message || "保存失败");
+      saveImagingRaw(selectedImagingReport.value.id, { ...imagingEditForm.value })
+        .catch((e) => notifyOnce("影像报告保存失败", e));
+    }
+
+    // 分类校验只看目标报告本身：已打开的正是它 -> 用详情；列表行有分类 -> 用行数据；否则拉取目标报告
+    async function targetCategories(id, row) {
+      if (selectedReport.value && selectedReport.value.id === id) return selectedReport.value.categories || "";
+      if (row && row.categories && String(row.categories).trim()) return row.categories;
+      const r = await api.getReport(id);
+      if (!r) return null;
+      return (r.data && r.data.categories) || "";
+    }
+
+    async function doImport(id, row) {
+      return runBusy("lab-" + id, async () => {
+        if (!confirm("确认入库？")) return;
+        try {
+          const categories = await targetCategories(id, row);
+          if (categories === null) return;
+          if (!String(categories).trim()) { alert("请填写检验项目分类后再入库（在报告详情中填写）"); return; }
+          await flushEditsFor(id);
+          const r = await api.importReport(id);
+          if (!r) return;
+          if (r.code !== 0) throw new Error(r.message || "入库失败");
+          alert("入库成功");
+          await loadLabReports();
+          if (selectedReport.value && selectedReport.value.id === id) await viewReport(id);
+        } catch (e) { alert("入库已中止：" + errMsg(e)); }
       });
     }
-    
-    function doImport(id) {
-      if (!confirm("确认入库？")) return;
-      if (!selectedReport.value.categories || !selectedReport.value.categories.trim()) {
-        alert("请填写检验项目分类后再入库");
-        return;
-      }
-      flushEditFormToLocal();
-      const pendingSave = editingItemId.value && selectedReport.value;
-      if (pendingSave) {
-        const item = selectedReport.value.items.find((it) => it.id === editingItemId.value);
-        if (item) {
-          api.updateReportItem(selectedReport.value.id, item.id, { ...editForm.value }).then(() => { editingItemId.value = null; doImportApi(id); });
-          return;
-        }
-      }
-      doImportApi(id);
-    }
-    function doImportApi(id) {
-      api.importReport(id).then((r) => {
-        if (r.code === 0) { alert("入库成功"); loadLabReports(); if (selectedReport.value) viewReport(selectedReport.value.id); }
-        else alert(r.message);
-      });
-    }
-    
-    function doImportImaging(id) {
-      if (!confirm("确认入库？")) return;
-      api.importImagingReport(id).then((r) => {
-        if (r.code === 0) { alert("入库成功"); loadImagingReports(); closeImagingReport(); }
-        else alert(r.message);
-      });
-    }
-    
-    function doConfirm(id) {
-      if (!confirm("确认核效？")) return;
-      if (!selectedReport.value.categories || !selectedReport.value.categories.trim()) {
-        alert("请填写检验项目分类后再入库");
-        return;
-      }
-      flushEditFormToLocal();
-      const pendingSave = editingItemId.value && selectedReport.value;
-      if (pendingSave) {
-        const item = selectedReport.value.items.find((it) => it.id === editingItemId.value);
-        if (item) {
-          api.updateReportItem(selectedReport.value.id, item.id, { ...editForm.value }).then(() => { editingItemId.value = null; doConfirmApi(id); });
-          return;
-        }
-      }
-      doConfirmApi(id);
-    }
-    function doConfirmApi(id) {
-      api.confirmReport(id).then((r) => {
-        if (r.code === 0) {
-          loadLabReports();
-          // 查找下一条待核效报告
+    async function doConfirm(id) {
+      return runBusy("lab-" + id, async () => {
+        if (!confirm("确认核效？")) return;
+        try {
+          const categories = await targetCategories(id, null);
+          if (categories === null) return;
+          if (!String(categories).trim()) { alert("请填写检验项目分类后再入库"); return; }
+          await flushEditsFor(id);
+          const r = await api.confirmReport(id);
+          if (!r) return;
+          if (r.code !== 0) throw new Error(r.message || "确认失败");
+          await loadLabReports();
           const currentIdx = labReports.value.findIndex(rep => rep.id === id);
           let nextReport = null;
           for (let i = currentIdx + 1; i < labReports.value.length; i++) {
-            if (labReports.value[i].ocr_status === 'review') {
-              nextReport = labReports.value[i];
-              break;
-            }
+            if (labReports.value[i].ocr_status === 'review' && labReports.value[i].id !== id) { nextReport = labReports.value[i]; break; }
           }
-          if (nextReport) {
-            viewReport(nextReport.id);
-          } else {
-            closeReport();
-          }
-        }
-        else alert(r.message);
+          if (nextReport) await viewReport(nextReport.id); else closeReport();
+        } catch (e) { alert("确认核效已中止：" + errMsg(e)); }
       });
     }
-    function doReOCR(id) {
-      if (!confirm("确认重新识别？现有数据将被替换。")) return;
-      api.reOCR(id).then((r) => {
-        if (r.code === 0) { alert("重新识别完成，请查看结果"); loadLabReports(); loadQuota(); }
-        else alert(r.message || "重新识别失败");
+    async function doImportImaging(id) {
+      return runBusy("imaging-" + id, async () => {
+        if (!confirm("确认入库？")) return;
+        try {
+          await flushImagingEditsFor(id);
+          const r = await api.importImagingReport(id);
+          if (!r) return;
+          if (r.code !== 0) throw new Error(r.message || "入库失败");
+          alert("入库成功");
+          await loadImagingReports();
+          if (selectedImagingReport.value && selectedImagingReport.value.id === id) closeImagingReport();
+        } catch (e) { alert("入库已中止：" + errMsg(e)); }
       });
     }
-    function doReOCRImaging(id) {
-      if (!confirm("确认重新识别？现有数据将被替换。")) return;
-      api.reOCRImaging(id).then((r) => {
-        if (r.code === 0) { alert("重新识别完成，请查看结果"); loadImagingReports(); loadQuota(); }
-        else alert(r.message || "重新识别失败");
+    async function doReOCR(id) {
+      return runBusy("lab-" + id, async () => {
+        if (!confirm("确认重新识别？现有数据将被替换。")) return;
+        try {
+          await awaitPendingSaves("lab:" + id);
+          const r = await api.reOCR(id);
+          if (!r) return;
+          if (r.code !== 0) throw new Error(r.message || "重新识别失败");
+          alert("重新识别完成，请查看结果");
+          await loadLabReports(); loadQuota();
+          if (selectedReport.value && selectedReport.value.id === id) await viewReport(id);
+        } catch (e) { notifyOnce("重新识别失败", e); }
       });
     }
-    function loadQuota() { api.getOCRQuota().then((r) => { if (r.data) quota.value = r.data; }); }
+    async function doReOCRImaging(id) {
+      return runBusy("imaging-" + id, async () => {
+        if (!confirm("确认重新识别？现有数据将被替换。")) return;
+        try {
+          await awaitPendingSaves("imaging:" + id);
+          const r = await api.reOCRImaging(id);
+          if (!r) return;
+          if (r.code !== 0) throw new Error(r.message || "重新识别失败");
+          alert("重新识别完成，请查看结果");
+          await loadImagingReports(); loadQuota();
+          if (selectedImagingReport.value && selectedImagingReport.value.id === id) await viewImagingReport(id);
+        } catch (e) { notifyOnce("重新识别失败", e); }
+      });
+    }
+
     const quotaPct = Vue.computed(() => {
       if (!quota.value || quota.value.total_quota === 0) return 0;
       return Math.min(100, Math.round((quota.value.used_count / quota.value.total_quota) * 100));
@@ -745,17 +874,18 @@ const OCRImportView = Vue.defineComponent({
       if (remain > 10) return "bg-orange-500";
       return "bg-red-500";
     });
-
     const batchDoneCount = Vue.computed(() => batchQueue.value.filter(item => item.status === 'done' || item.status === 'error').length);
-    const batchPct = Vue.computed(() => {
-      if (!batchQueue.value.length) return 0;
-      return Math.round((batchDoneCount.value / batchQueue.value.length) * 100);
-    });
+    const batchPct = Vue.computed(() => batchQueue.value.length ? Math.round((batchDoneCount.value / batchQueue.value.length) * 100) : 0);
 
-    // 行内编辑
+    // ---- 行内编辑 ----
     function startEdit(item, idx) {
-      if (editingItemId.value === item.id) return;
-      flushEditFormToLocal();
+      if (editingItemId.value === item.id) { selectedRowIndex.value = idx; updateHighlight(idx); return; }
+      // 切换行前先把上一行编辑落库（失败提示，且入库时会等它并中止）
+      if (editingItemId.value && selectedReport.value) {
+        flushEditFormToLocal();
+        saveItem(selectedReport.value.id, editingItemId.value, { ...editForm.value })
+          .catch((e) => notifyOnce("编辑保存失败", e));
+      }
       editingItemId.value = item.id;
       editForm.value = {
         test_item_name: item.test_item_name || "",
@@ -765,7 +895,8 @@ const OCRImportView = Vue.defineComponent({
         flag: item.flag || "",
       };
       selectedRowIndex.value = idx;
-      Vue.nextTick(() => { if (editInput.value && editInput.value[0]) editInput.value[0].focus(); });
+      updateHighlight(idx);
+      Vue.nextTick(() => { const el = Array.isArray(editInput.value) ? editInput.value[0] : editInput.value; if (el) el.focus(); });
     }
     function flushEditFormToLocal() {
       if (!editingItemId.value || !selectedReport.value || !selectedReport.value.items) return;
@@ -777,39 +908,62 @@ const OCRImportView = Vue.defineComponent({
       item.ref_interval_text = editForm.value.ref_interval_text;
       item.flag = editForm.value.flag;
     }
-    function saveEdit(item) {
+    async function saveEdit(item) {
+      if (!selectedReport.value) return;
       flushEditFormToLocal();
-      const snapshot = { ...editForm.value };
-      api.updateReportItem(selectedReport.value.id, item.id, snapshot).then((r) => {
-        if (r.code === 0) { editingItemId.value = null; } else { alert(r.message || "保存失败"); }
-      });
+      try {
+        await saveItem(selectedReport.value.id, item.id, { ...editForm.value });
+        if (editingItemId.value === item.id) editingItemId.value = null;
+      } catch (e) { notifyOnce("保存失败", e); }
     }
     function onEditBlur() {
       if (!editingItemId.value || !selectedReport.value) return;
       flushEditFormToLocal();
-      const itemId = editingItemId.value;
-      const reportId = selectedReport.value.id;
-      const editFormSnapshot = { ...editForm.value };
-      setTimeout(() => { api.updateReportItem(reportId, itemId, editFormSnapshot).catch(() => {}); }, 300);
+      saveItem(selectedReport.value.id, editingItemId.value, { ...editForm.value })
+        .catch((e) => notifyOnce("编辑保存失败", e));
     }
     function cancelEdit() { editingItemId.value = null; }
-
     function selectRow(idx) { selectedRowIndex.value = idx; updateHighlight(idx); }
 
+    // ---- OCR 高亮框 / 放大镜：原图坐标按显示尺寸比例换算 ----
+    function imgElement() { const el = imageEl.value; return Array.isArray(el) ? el[0] : el; }
+    function updateImageSize() {
+      const img = imgElement();
+      if (!img || !img.naturalWidth || !img.naturalHeight) { imageSize.value = null; return; }
+      imageSize.value = {
+        clientWidth: img.clientWidth, clientHeight: img.clientHeight,
+        naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight,
+        offsetLeft: img.offsetLeft, offsetTop: img.offsetTop,
+      };
+    }
+    // 返回显示坐标 rect + 原图坐标 n*；bbox 若为 0~1 归一化坐标则先还原为原图像素
+    function scaledRect() {
+      const b = highlightRaw.value, s = imageSize.value;
+      if (!b || !s) return null;
+      const normalized = b.x <= 1 && b.y <= 1 && b.w <= 1 && b.h <= 1;
+      const nx = normalized ? b.x * s.naturalWidth : b.x;
+      const ny = normalized ? b.y * s.naturalHeight : b.y;
+      const nw = normalized ? b.w * s.naturalWidth : b.w;
+      const nh = normalized ? b.h * s.naturalHeight : b.h;
+      const sx = s.clientWidth / s.naturalWidth;
+      const sy = s.clientHeight / s.naturalHeight;
+      return { left: s.offsetLeft + nx * sx, top: s.offsetTop + ny * sy, width: nw * sx, height: nh * sy, nx, ny, nw, nh };
+    }
+    const highlightRect = Vue.computed(() => {
+      const r = scaledRect();
+      return r ? { x: r.left, y: r.top, w: r.width, h: r.height } : null;
+    });
     const highlightStyle = Vue.computed(() => {
-      if (!highlightRect.value) return {};
-      const r = highlightRect.value;
-      return { left: r.x + "px", top: r.y + "px", width: r.w + "px", height: r.h + "px" };
+      const r = scaledRect();
+      return r ? { left: r.left + "px", top: r.top + "px", width: r.width + "px", height: r.height + "px" } : {};
     });
     const magnifierStyle = Vue.computed(() => {
-      if (!highlightRect.value) return {};
-      const r = highlightRect.value;
-      return { left: r.x + r.w + 8 + "px", top: Math.max(0, r.y - 20) + "px" };
+      const r = scaledRect();
+      return r ? { left: r.left + r.width + 8 + "px", top: Math.max(0, r.top - 20) + "px" } : {};
     });
-
     function updateHighlight(idx) {
       if (!selectedReport.value || !selectedReport.value.items || idx < 0 || idx >= selectedReport.value.items.length) {
-        highlightRect.value = null; magnifierReady.value = false; return;
+        highlightRaw.value = null; magnifierReady.value = false; return;
       }
       const item = selectedReport.value.items[idx];
       let bbox = null;
@@ -817,27 +971,41 @@ const OCRImportView = Vue.defineComponent({
         try { bbox = typeof item.ocr_bbox === "string" ? JSON.parse(item.ocr_bbox) : item.ocr_bbox; } catch (e) { bbox = null; }
       }
       if (bbox && bbox.x != null && bbox.y != null) {
-        highlightRect.value = { x: bbox.x, y: bbox.y, w: bbox.w || 100, h: bbox.h || 30 };
-        Vue.nextTick(() => drawMagnifier(bbox));
-      } else { highlightRect.value = null; magnifierReady.value = false; }
+        const normalized = bbox.x <= 1 && bbox.y <= 1 && (bbox.w == null || bbox.w <= 1) && (bbox.h == null || bbox.h <= 1);
+        highlightRaw.value = {
+          x: Number(bbox.x), y: Number(bbox.y),
+          w: bbox.w != null ? Number(bbox.w) : (normalized ? 0.1 : 100),
+          h: bbox.h != null ? Number(bbox.h) : (normalized ? 0.03 : 30),
+        };
+        Vue.nextTick(() => { updateImageSize(); drawMagnifier(); });
+      } else { highlightRaw.value = null; magnifierReady.value = false; }
     }
-    function drawMagnifier(bbox) {
-      if (!magnifier.value || !imageEl.value) return;
-      const canvas = magnifier.value[0] || magnifier.value;
-      const ctx = canvas.getContext("2d");
-      const img = imageEl.value[0] || imageEl.value;
-      const sx = Math.max(0, bbox.x - 10), sy = Math.max(0, bbox.y - 10);
-      const sw = bbox.w + 20, sh = bbox.h + 20;
+    function drawMagnifier(retried) {
+      const r = scaledRect();
+      const img = imgElement();
+      const canvasEl = Array.isArray(magnifier.value) ? magnifier.value[0] : magnifier.value;
+      if (!r || !img) { magnifierReady.value = false; return; }
+      if (!canvasEl) { // canvas 随 highlightRect 出现，下一帧再画
+        if (!retried) Vue.nextTick(() => drawMagnifier(true));
+        return;
+      }
+      const ctx = canvasEl.getContext("2d");
+      const sx = Math.max(0, r.nx - 10), sy = Math.max(0, r.ny - 10);
+      const sw = Math.min(img.naturalWidth - sx, r.nw + 20);
+      const sh = Math.min(img.naturalHeight - sy, r.nh + 20);
+      if (sw <= 0 || sh <= 0) { magnifierReady.value = false; return; }
       ctx.clearRect(0, 0, 120, 80);
       try { ctx.drawImage(img, sx, sy, sw, sh, 0, 0, 120, 80); magnifierReady.value = true; }
       catch (e) { magnifierReady.value = false; }
     }
+    Vue.watch(zoomLevel, () => Vue.nextTick(() => { updateImageSize(); drawMagnifier(); }));
 
-    // 快捷键
+    // ---- 快捷键：编辑态（input/textarea/select/contentEditable）一律不拦截 ----
     function onKeyDown(e) {
-      if (!selectedReport.value) return;
-      const tag = e.target.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA") { if (e.key === " ") e.preventDefault(); return; }
+      if (!selectedReport.value || showLinkModal.value) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const t = e.target;
+      if (t && (t.isContentEditable || (t.closest && t.closest("input, textarea, select, [contenteditable]")))) return;
       if (e.key === "Tab") { e.preventDefault(); moveToNextCell(); }
       else if (e.key === "Enter") { e.preventDefault(); saveAndJumpNext(); }
       else if (e.key === " ") { e.preventDefault(); zoomLevel.value = zoomLevel.value === 1 ? 2 : 1; }
@@ -845,47 +1013,30 @@ const OCRImportView = Vue.defineComponent({
     function moveToNextCell() {
       if (!selectedReport.value || !selectedReport.value.items) return;
       const nextIdx = selectedRowIndex.value + 1;
-      if (nextIdx < selectedReport.value.items.length) { const item = selectedReport.value.items[nextIdx]; startEdit(item, nextIdx); }
+      if (nextIdx < selectedReport.value.items.length) startEdit(selectedReport.value.items[nextIdx], nextIdx);
     }
-    function saveAndJumpNext() {
-      if (editingItemId.value && selectedReport.value) {
-        const item = selectedReport.value.items.find((it) => it.id === editingItemId.value);
-        if (item) {
-          flushEditFormToLocal();
-          api.updateReportItem(selectedReport.value.id, item.id, editForm.value).then((r) => {
-            if (r.code === 0) {
-              editingItemId.value = null;
-              const items = selectedReport.value.items;
-              const currentIdx = items.indexOf(item);
-              for (let i = currentIdx + 1; i < items.length; i++) {
-                if (items[i].confidence < 95) { startEdit(items[i], i); return; }
-              }
-            }
-          });
+    async function saveAndJumpNext() {
+      if (!editingItemId.value || !selectedReport.value) return;
+      const item = (selectedReport.value.items || []).find((it) => it.id === editingItemId.value);
+      if (!item) return;
+      flushEditFormToLocal();
+      try {
+        await saveItem(selectedReport.value.id, item.id, { ...editForm.value });
+        editingItemId.value = null;
+        const items = selectedReport.value.items;
+        for (let i = items.indexOf(item) + 1; i < items.length; i++) {
+          if (items[i].confidence < 95) { startEdit(items[i], i); return; }
         }
-      }
+      } catch (e) { notifyOnce("保存失败", e); }
     }
 
-    // 映射向导
-    const wizardVisible = Vue.ref(false);
-    const wizardReportId = Vue.ref(null);
-    const wizardHospitalId = Vue.ref(null);
-    const wizardImageUrl = Vue.ref("");
-    const wizardFilePath = Vue.ref("");
+    // ---- 映射向导 ----
     function openMappingWizard(report) {
       wizardReportId.value = report.id; wizardHospitalId.value = report.hospital_id || null;
       wizardImageUrl.value = api.getReportImage(report.id); wizardFilePath.value = report.file_path || "";
       wizardVisible.value = true;
     }
     function onWizardDone({ reportId }) { wizardVisible.value = false; loadLabReports(); loadQuota(); viewReport(reportId); }
-
-    // 影像映射向导
-    const imagingWizardVisible = Vue.ref(false);
-    const imagingWizardReportId = Vue.ref(null);
-    const imagingWizardHospitalId = Vue.ref(null);
-    const imagingWizardImageUrl = Vue.ref("");
-    const imagingWizardFilePath = Vue.ref("");
-
     function openImagingMappingWizard(row) {
       imagingWizardReportId.value = row.id;
       imagingWizardHospitalId.value = row.hospital_id;
@@ -893,33 +1044,46 @@ const OCRImportView = Vue.defineComponent({
       imagingWizardFilePath.value = row.file_path || "";
       imagingWizardVisible.value = true;
     }
+    function onImagingWizardDone() { imagingWizardVisible.value = false; loadImagingReports(); }
 
-    function onImagingWizardDone() {
-      imagingWizardVisible.value = false;
-      loadImagingReports(); // 刷新列表
-    }
-
-    // 关联项目
-    function openLinkModal(item) {
+    // ---- 关联标准项目 ----
+    async function openLinkModal(item) {
       linkingItem.value = item; linkSearch.value = ''; linkSelectedId.value = null; linkCreateAlias.value = true;
       showLinkModal.value = true;
-      if (!allTestItems.value.length) { api.listTestItems().then(r => { if (r.data) { allTestItems.value = r.data; filterLinkItems(); } }); }
-      else filterLinkItems();
+      if (!allTestItems.value.length) {
+        const seq = ++linkSeq;
+        try {
+          const r = await api.listTestItems();
+          if (seq !== linkSeq || !r) return;
+          allTestItems.value = normalizeList(r);
+        } catch (e) { if (seq === linkSeq) notifyOnce("标准项目加载失败", e); return; }
+      }
+      filterLinkItems();
     }
     function filterLinkItems() {
       const q = linkSearch.value.toLowerCase();
-      filteredLinkItems.value = allTestItems.value.filter(it => it.standard_name.toLowerCase().includes(q) || it.code.toLowerCase().includes(q));
+      filteredLinkItems.value = allTestItems.value.filter(it =>
+        (it.standard_name || "").toLowerCase().includes(q) || (it.code || "").toLowerCase().includes(q));
     }
     async function doLinkItem() {
-      if (!linkSelectedId.value || !linkingItem.value) return;
-      const reportId = selectedReport.value.id;
-      const itemId = linkingItem.value.id;
-      await api.updateReportItem(reportId, itemId, Object.assign({}, linkingItem.value, { test_item_id: linkSelectedId.value }));
-      if (linkCreateAlias.value) { await api.createAlias(linkSelectedId.value, { alias_name: linkingItem.value.test_item_name, hospital_id: selectedReport.value.hospital_id || null }); }
-      linkingItem.value.test_item_id = linkSelectedId.value;
-      const matched = allTestItems.value.find(it => it.id === linkSelectedId.value);
-      if (matched) linkingItem.value.test_item_name = matched.standard_name;
-      showLinkModal.value = false;
+      if (!linkSelectedId.value || !linkingItem.value || !selectedReport.value) return;
+      return runBusy("link", async () => {
+        const reportId = selectedReport.value.id;
+        const item = linkingItem.value;
+        try {
+          await trackSave("lab:" + reportId,
+            api.updateReportItem(reportId, item.id, Object.assign({}, item, { test_item_id: linkSelectedId.value })));
+        } catch (e) { notifyOnce("关联失败", e); return; }
+        if (linkCreateAlias.value) {
+          try {
+            await api.createAlias(linkSelectedId.value, { alias_name: item.test_item_name, hospital_id: selectedReport.value.hospital_id || null });
+          } catch (e) { notifyOnce("已关联，但创建别名失败", e); }
+        }
+        item.test_item_id = linkSelectedId.value;
+        const matched = allTestItems.value.find(it => it.id === linkSelectedId.value);
+        if (matched) item.test_item_name = matched.standard_name;
+        showLinkModal.value = false;
+      });
     }
 
     function statusClass(s) {
@@ -928,31 +1092,20 @@ const OCRImportView = Vue.defineComponent({
     function statusText(s) {
       return { pending: "待识别", processing: "识别中", review: "待核效", imported: "已入库", failed: "失败" }[s] || s;
     }
-
-    function onImageLoad() {
-      // 报告图片加载完成
-    }
-
-    function onImagingImageLoad() {
-      // 影像图片加载完成
-    }
-
-    // 格式化日期：只取日期部分 YYYY-MM-DD
+    function onImageLoad() { updateImageSize(); Vue.nextTick(drawMagnifier); }
+    function onImagingImageLoad() { /* 影像图片加载完成 */ }
     function formatDate(raw) {
       if (!raw) return '-';
-      const s = String(raw).trim();
-      // 先尝试提取 YYYY-MM-DD 或 YYYY/MM/DD 或 YYYY.MM.DD
-      const m = s.match(/(\d{4}[-\/\.]\d{1,2}[-\/\.]\d{1,2})/);
-      if (m) return m[1].replace(/[\/.]/g, '-');
-      // 回退：取第一个空格前的部分
-      return s.split(/\s+/)[0].replace(/[\/.]/g, '-');
+      const m = String(raw).trim().match(/(\d{4})[-\/\.](\d{1,2})[-\/\.](\d{1,2})/);
+      if (!m) return String(raw).trim().split(/[\sT]+/)[0];
+      return m[1] + "-" + m[2].padStart(2, "0") + "-" + m[3].padStart(2, "0");
     }
 
     return {
       subjects, hospitals, labReports, imagingReports, imagingTypes, form, uploading, selectedReport, selectedImagingReport, reportImageUrl, imagingImageUrl, selectedRowIndex,
       editingItemId, editForm, imagingEditForm, zoomLevel, quota, quotaPct, quotaClass, quotaBarClass,
       highlightRect, highlightStyle, magnifierReady, magnifierStyle, imageEl, imagingEl, magnifier, editInput,
-      reportListColumns, imagingReportListColumns, onFileChange, upload, viewReport, viewImagingReport, closeReport, closeImagingReport, 
+      reportListColumns, imagingReportListColumns, onFileChange, upload, viewReport, viewImagingReport, closeReport, closeImagingReport,
       doImport, doImportImaging, doConfirm, doReOCR, doReOCRImaging, saveReportCategory, saveImagingReport,
       loadQuota, startEdit, saveEdit, onEditBlur, flushEditFormToLocal, cancelEdit, selectRow,
       onImageLoad, onImagingImageLoad, statusClass, statusText, confClass, flagBadge, isPdf, isImagingPdf,
@@ -962,7 +1115,7 @@ const OCRImportView = Vue.defineComponent({
       imagingWizardVisible, imagingWizardReportId, imagingWizardHospitalId, imagingWizardImageUrl, imagingWizardFilePath,
       openImagingMappingWizard, onImagingWizardDone,
       selectedFiles, batchQueue, batchUploading, batchCurrent, batchDoneCount, batchPct, removeFile,
-      onReportCategoryChange, getImagingTypeName, formatDate,
+      onReportCategoryChange, getImagingTypeName, formatDate, listError, retryLoad, isBusy,
     };
   },
 });

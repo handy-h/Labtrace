@@ -4,12 +4,13 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>LabTrace API 参考</title>
-    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Tailwind CSS 3.4.17 本地文件 -->
+    <script src="/vendor/tailwind-3.4.17.js?v=20261231-1"></script>
 </head>
 <body class="bg-slate-50 text-slate-800 font-sans">
     <div class="max-w-4xl mx-auto px-4 py-8">
         <h1 class="text-3xl font-bold text-slate-900 mb-2">LabTrace API 参考</h1>
-        <p class="text-slate-500 mb-8">所有接口路径前缀为 <code class="bg-slate-200 px-1 rounded">/api/v1</code></p>
+        <p class="text-slate-500 mb-8">所有接口路径前缀为 <code class="bg-slate-200 px-1 rounded">/api/v1</code>（CSRF token 接口除外）。列表接口支持 <code class="bg-slate-200 px-1 rounded">page</code>/<code class="bg-slate-200 px-1 rounded">page_size</code> 分页（page_size 有上限）。写请求需先取 CSRF token 并带 <code class="bg-slate-200 px-1 rounded">X-CSRF-Token</code> 头。</p>
 
         <section class="mb-8">
             <h2 class="text-xl font-semibold mb-3 text-blue-600">系统</h2>
@@ -19,6 +20,7 @@
                         <tr><th class="text-left px-4 py-2">方法</th><th class="text-left px-4 py-2">路径</th><th class="text-left px-4 py-2">说明</th></tr>
                     </thead>
                     <tbody>
+                        <tr><td class="px-4 py-2 font-mono text-green-600">GET</td><td class="px-4 py-2 font-mono">/api/csrf-token</td><td class="px-4 py-2">获取 CSRF token（写请求需带 X-CSRF-Token；不在 /api/v1 前缀下）</td></tr>
                         <tr><td class="px-4 py-2 font-mono text-green-600">GET</td><td class="px-4 py-2 font-mono">/ping</td><td class="px-4 py-2">健康检查 / 版本信息</td></tr>
                         <tr><td class="px-4 py-2 font-mono text-green-600">GET</td><td class="px-4 py-2 font-mono">/ocr/quota</td><td class="px-4 py-2">查询 OCR 月度额度</td></tr>
                         <tr><td class="px-4 py-2 font-mono text-yellow-600">PUT</td><td class="px-4 py-2 font-mono">/ocr/quota</td><td class="px-4 py-2">手动调整 OCR 额度</td></tr>
@@ -74,6 +76,27 @@
                         <tr><td class="px-4 py-2 font-mono text-blue-600">POST</td><td class="px-4 py-2 font-mono">/test-items</td><td class="px-4 py-2">创建</td></tr>
                         <tr><td class="px-4 py-2 font-mono text-yellow-600">PUT</td><td class="px-4 py-2 font-mono">/test-items/:id</td><td class="px-4 py-2">更新</td></tr>
                         <tr><td class="px-4 py-2 font-mono text-red-600">DELETE</td><td class="px-4 py-2 font-mono">/test-items/:id</td><td class="px-4 py-2">删除</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-green-600">GET</td><td class="px-4 py-2 font-mono">/test-items/:id/aliases</td><td class="px-4 py-2">项目别名列表</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-blue-600">POST</td><td class="px-4 py-2 font-mono">/test-items/:id/aliases</td><td class="px-4 py-2">新增别名</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-red-600">DELETE</td><td class="px-4 py-2 font-mono">/test-item-aliases/:aliasId</td><td class="px-4 py-2">删除别名</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-green-600">GET</td><td class="px-4 py-2 font-mono">/test-items/:id/reference-intervals</td><td class="px-4 py-2">参考区间列表</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-blue-600">POST</td><td class="px-4 py-2 font-mono">/test-items/:id/reference-intervals</td><td class="px-4 py-2">新增参考区间</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-yellow-600">PUT</td><td class="px-4 py-2 font-mono">/reference-intervals/:refId</td><td class="px-4 py-2">更新参考区间</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-red-600">DELETE</td><td class="px-4 py-2 font-mono">/reference-intervals/:refId</td><td class="px-4 py-2">删除参考区间</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-green-600">GET</td><td class="px-4 py-2 font-mono">/unit-conversions</td><td class="px-4 py-2">单位转换列表 (?test_item_id=)</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-blue-600">POST</td><td class="px-4 py-2 font-mono">/unit-conversions</td><td class="px-4 py-2">新增单位转换</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-yellow-600">PUT</td><td class="px-4 py-2 font-mono">/unit-conversions/:id</td><td class="px-4 py-2">更新单位转换</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-red-600">DELETE</td><td class="px-4 py-2 font-mono">/unit-conversions/:id</td><td class="px-4 py-2">删除单位转换</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-green-600">GET</td><td class="px-4 py-2 font-mono">/calculation-rules</td><td class="px-4 py-2">计算校验规则列表</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-blue-600">POST</td><td class="px-4 py-2 font-mono">/calculation-rules</td><td class="px-4 py-2">新增计算规则</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-yellow-600">PUT</td><td class="px-4 py-2 font-mono">/calculation-rules/:id</td><td class="px-4 py-2">更新计算规则</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-red-600">DELETE</td><td class="px-4 py-2 font-mono">/calculation-rules/:id</td><td class="px-4 py-2">删除计算规则</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-green-600">GET</td><td class="px-4 py-2 font-mono">/hospital-rules</td><td class="px-4 py-2">医院解析规则列表 (?hospital_id=)</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-blue-600">POST</td><td class="px-4 py-2 font-mono">/hospital-rules</td><td class="px-4 py-2">新增医院规则</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-yellow-600">PUT</td><td class="px-4 py-2 font-mono">/hospital-rules/:id</td><td class="px-4 py-2">更新医院规则</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-red-600">DELETE</td><td class="px-4 py-2 font-mono">/hospital-rules/:id</td><td class="px-4 py-2">删除医院规则</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-green-600">GET</td><td class="px-4 py-2 font-mono">/hospitals/:id/mapping-template</td><td class="px-4 py-2">医院列映射模板</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-blue-600">POST</td><td class="px-4 py-2 font-mono">/hospitals/:id/mapping-template</td><td class="px-4 py-2">保存医院列映射模板</td></tr>
                     </tbody>
                 </table>
             </div>
@@ -117,6 +140,16 @@
                         <tr><td class="px-4 py-2 font-mono text-blue-600">POST</td><td class="px-4 py-2 font-mono">/imaging/upload</td><td class="px-4 py-2">上传影像报告</td></tr>
                         <tr><td class="px-4 py-2 font-mono text-green-600">GET</td><td class="px-4 py-2 font-mono">/imaging-reports</td><td class="px-4 py-2">影像报告列表</td></tr>
                         <tr><td class="px-4 py-2 font-mono text-green-600">GET</td><td class="px-4 py-2 font-mono">/imaging-reports/:id</td><td class="px-4 py-2">影像报告详情</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-yellow-600">PUT</td><td class="px-4 py-2 font-mono">/imaging-reports/:id</td><td class="px-4 py-2">更新影像报告</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-red-600">DELETE</td><td class="px-4 py-2 font-mono">/imaging-reports/:id</td><td class="px-4 py-2">删除影像报告</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-green-600">GET</td><td class="px-4 py-2 font-mono">/imaging-reports/:id/image</td><td class="px-4 py-2">查看原始图片/PDF</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-green-600">GET</td><td class="px-4 py-2 font-mono">/imaging-reports/:id/ocr-blocks</td><td class="px-4 py-2">OCR 识别块</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-blue-600">POST</td><td class="px-4 py-2 font-mono">/imaging-reports/:id/apply-mapping</td><td class="px-4 py-2">应用列映射</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-blue-600">POST</td><td class="px-4 py-2 font-mono">/imaging-reports/:id/confirm</td><td class="px-4 py-2">确认影像报告</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-blue-600">POST</td><td class="px-4 py-2 font-mono">/imaging-reports/:id/import</td><td class="px-4 py-2">导入影像报告</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-blue-600">POST</td><td class="px-4 py-2 font-mono">/imaging-reports/:id/re-ocr</td><td class="px-4 py-2">重新 OCR</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-green-600">GET</td><td class="px-4 py-2 font-mono">/hospitals/:id/imaging-mapping-template</td><td class="px-4 py-2">医院影像映射模板</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-blue-600">POST</td><td class="px-4 py-2 font-mono">/hospitals/:id/imaging-mapping-template</td><td class="px-4 py-2">保存医院影像映射模板</td></tr>
                     </tbody>
                 </table>
             </div>
@@ -146,11 +179,11 @@
                         <tr><th class="text-left px-4 py-2">方法</th><th class="text-left px-4 py-2">路径</th><th class="text-left px-4 py-2">说明</th></tr>
                     </thead>
                     <tbody>
-                        <tr><td class="px-4 py-2 font-mono text-blue-600">POST</td><td class="px-4 py-2 font-mono">/backups/export</td><td class="px-4 py-2">导出加密备份</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-blue-600">POST</td><td class="px-4 py-2 font-mono">/backups/export</td><td class="px-4 py-2">导出备份</td></tr>
                         <tr><td class="px-4 py-2 font-mono text-blue-600">POST</td><td class="px-4 py-2 font-mono">/backups/import</td><td class="px-4 py-2">导入恢复备份</td></tr>
                         <tr><td class="px-4 py-2 font-mono text-green-600">GET</td><td class="px-4 py-2 font-mono">/backups</td><td class="px-4 py-2">备份历史</td></tr>
+                        <tr><td class="px-4 py-2 font-mono text-red-600">DELETE</td><td class="px-4 py-2 font-mono">/backups/:id</td><td class="px-4 py-2">删除备份</td></tr>
                         <tr><td class="px-4 py-2 font-mono text-green-600">GET</td><td class="px-4 py-2 font-mono">/audit-logs</td><td class="px-4 py-2">审计日志 (带筛选)</td></tr>
-                        <tr><td class="px-4 py-2 font-mono text-blue-600">POST</td><td class="px-4 py-2 font-mono">/audit-logs/verify</td><td class="px-4 py-2">验证审计日志完整性</td></tr>
                     </tbody>
                 </table>
             </div>
@@ -174,15 +207,14 @@
         </section>
 
         <footer class="text-xs text-slate-400 mt-12 pt-4 border-t">
-            LabTrace API Reference &mdash; <span id="version">v0.2.0</span>
+            LabTrace API Reference &mdash; <span id="version">版本加载中…</span>
         </footer>
     </div>
     <script>
     fetch('/api/v1/ping').then(r => r.json()).then(d => {
-        if (d.data && d.data.version) {
-            document.getElementById('version').textContent = d.data.version;
-        }
-    }).catch(() => {});
+        document.getElementById('version').textContent =
+            (d.data && d.data.version) ? d.data.version : '版本未知';
+    }).catch(() => { document.getElementById('version').textContent = '版本未知'; });
     </script>
 </body>
 </html>

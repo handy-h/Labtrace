@@ -3,6 +3,9 @@ const DashboardView = Vue.defineComponent({
   template: `
   <div class="page">
     <h1 class="page-title">仪表盘</h1>
+    <div v-if="error" role="alert" class="error-banner" style="margin: 0 0 1rem">{{error}}
+      <button type="button" class="btn-ghost" @click="reloadAll">重试</button>
+    </div>
 
     <!-- 统计卡片 -->
     <div class="stats-grid">
@@ -25,7 +28,7 @@ const DashboardView = Vue.defineComponent({
     </div>
 
     <!-- OCR 配额 + 最近操作 -->
-    <div class="stats-grid" style="grid-template-columns: repeat(2, 1fr);">
+    <div class="stats-grid stats-grid-2">
       <div class="card">
         <div class="stat-label mb-1">本月OCR调用次数</div>
         <div class="flex items-center gap-3">
@@ -56,14 +59,14 @@ const DashboardView = Vue.defineComponent({
         <select v-model="filter.flag" class="form-select" style="width: auto">
           <option value="">全部提示符</option><option value="H">H(偏高)</option><option value="L">L(偏低)</option>
         </select>
-        <button @click="loadAnomalies" class="btn btn-primary btn-sm">筛选</button>
-        <button @click="exportAnomaliesCsv" class="btn btn-secondary btn-sm" v-if="anomalies.length">导出CSV</button>
+        <button @click="applyFilter" class="btn btn-primary btn-sm">筛选</button>
+        <button @click="exportAnomaliesCsv" class="btn btn-secondary btn-sm" :disabled="exporting || !anomalyTotal">{{exporting ? '导出中…' : '导出全部CSV'}}</button>
       </div>
 
       <data-table
         :columns="anomalyColumns"
         :data="anomalies"
-        empty-text="暂无异常数据"
+        :empty-text="anomalyError ? '加载失败' : '暂无异常数据'"
       >
         <template #cell-value="{ row }">
           <span class="cell-medium" :class="confClass(row.confidence)">{{row.value}}</span>
@@ -72,14 +75,27 @@ const DashboardView = Vue.defineComponent({
           <span v-html="flagBadge(row.flag)"></span>
         </template>
       </data-table>
+      <div v-if="anomalyError" role="alert" class="text-sm" style="color: var(--color-danger); margin-top: 0.5rem">{{anomalyError}}</div>
+      <div class="pagination-bar" v-if="anomalyTotal > 0">
+        <span>共 {{anomalyTotal}} 条 · 第 {{page}} / {{totalPages}} 页</span>
+        <button class="btn btn-secondary btn-sm" :disabled="page <= 1" @click="goPage(page - 1)">上一页</button>
+        <button class="btn btn-secondary btn-sm" :disabled="page >= totalPages" @click="goPage(page + 1)">下一页</button>
+      </div>
     </div>
   </div>`,
   setup() {
-    const summary = Vue.ref({ subjects: 0, pending: 0, anomalies: 0, hospitals: 0 });
+    const summary = Vue.ref({ subjects: '-', pending: '-', anomalies: '-', hospitals: '-' });
     const anomalies = Vue.ref([]);
+    const anomalyTotal = Vue.ref(0);
+    const page = Vue.ref(1);
+    const pageSize = 20;
     const filter = Vue.ref({ flag: '' });
     const quota = Vue.ref(null);
     const recentLog = Vue.ref(null);
+    const error = Vue.ref('');
+    const anomalyError = Vue.ref('');
+    const exporting = Vue.ref(false);
+    let anomalySeq = 0;
 
     const anomalyColumns = [
       { key: 'subject_name', label: '受检者', align: 'center' },
@@ -89,6 +105,7 @@ const DashboardView = Vue.defineComponent({
       { key: 'hospital_name', label: '医院' },
       { key: 'flag', label: '提示符', align: 'center' },
     ];
+    const totalPages = Vue.computed(() => Math.max(1, Math.ceil(anomalyTotal.value / pageSize)));
 
     const quotaTextClass = Vue.computed(() => {
       if (!quota.value) return 'text-slate-500';
@@ -110,32 +127,84 @@ const DashboardView = Vue.defineComponent({
     });
 
     const _ctrl = new AbortController();
+    function fail(prefix, e) {
+      if (!e) return;
+      error.value = prefix + '：' + (e.message || '未知错误');
+    }
 
     function loadSummary() {
-      api.dashboardSummary(_ctrl.signal).then(r => { if (r && r.data) summary.value = r.data; });
+      api.dashboardSummary(_ctrl.signal)
+        .then(r => { if (r && r.data) summary.value = r.data; })
+        .catch(e => fail('概览加载失败', e));
     }
     function loadAnomalies() {
-      const params = {};
+      const my = ++anomalySeq;
+      const params = { page: page.value, page_size: pageSize };
       if (filter.value.flag) params.flag = filter.value.flag;
-      api.dashboardAnomalies(params, _ctrl.signal).then(r => { if (r && r.data && r.data.data) anomalies.value = r.data.data; });
-    }
-    function loadQuota() {
-      api.getOCRQuota(_ctrl.signal).then(r => { if (r && r.data) quota.value = r.data; });
-    }
-    function loadRecentLog() {
-      api.listAuditLogs({ action: 'ocr_upload' }, _ctrl.signal).then(r => {
-        if (r && r.data && r.data.length > 0) recentLog.value = r.data[0];
+      api.dashboardAnomalies(params, _ctrl.signal).then(r => {
+        if (!r || my !== anomalySeq) return;
+        const pg = unwrapPage(r);
+        anomalies.value = pg.items;
+        anomalyTotal.value = pg.total;
+        anomalyError.value = '';
+      }).catch(e => {
+        if (my !== anomalySeq) return;
+        anomalies.value = []; anomalyTotal.value = 0;
+        anomalyError.value = '异常列表加载失败：' + ((e && e.message) || '未知错误');
       });
     }
+    function applyFilter() { page.value = 1; loadAnomalies(); }
+    function goPage(p) {
+      page.value = Math.min(Math.max(1, p), totalPages.value);
+      loadAnomalies();
+    }
+    function loadQuota() {
+      api.getOCRQuota(_ctrl.signal)
+        .then(r => { if (r && r.data) quota.value = r.data; })
+        .catch(e => fail('OCR 配额加载失败', e));
+    }
+    function loadRecentLog() {
+      api.listAuditLogs({ action: 'ocr_upload', page: 1, page_size: 1 }, _ctrl.signal).then(r => {
+        const items = unwrapList(r);
+        if (items.length) recentLog.value = items[0];
+      }).catch(e => fail('最近操作加载失败', e));
+    }
+    function reloadAll() { error.value = ''; loadSummary(); loadAnomalies(); loadQuota(); loadRecentLog(); }
 
-    function exportAnomaliesCsv() {
-      const headers = ['subject_name', 'sample_date', 'test_item_name', 'value', 'hospital_name', 'flag'];
-      const headerLabels = ['受检者', '采样日期', '项目', '结果', '医院', '提示符'];
-      exportCsv('异常数据', headerLabels, anomalies.value);
+    // 导出全部（按当前筛选分页拉全，page_size 取 100，受服务端上限约束靠 total 循环）
+    async function exportAnomaliesCsv() {
+      if (exporting.value) return;
+      exporting.value = true;
+      try {
+        const all = [];
+        let p = 1;
+        for (;;) {
+          const params = { page: p, page_size: 100 };
+          if (filter.value.flag) params.flag = filter.value.flag;
+          const r = await api.dashboardAnomalies(params);
+          const pg = unwrapPage(r);
+          all.push(...pg.items);
+          if (!pg.items.length || all.length >= pg.total) break;
+          p++;
+          if (p > 1000) break;
+        }
+        exportCsv('异常数据', [
+          { label: '受检者', key: 'subject_name' },
+          { label: '采样日期', key: 'sample_date' },
+          { label: '项目', key: 'test_item_name' },
+          { label: '结果', key: 'value' },
+          { label: '医院', key: 'hospital_name' },
+          { label: '提示符', key: 'flag' },
+        ], all);
+      } catch (e) {
+        notifyError(e, '导出失败');
+      } finally {
+        exporting.value = false;
+      }
     }
 
     Vue.onMounted(() => { loadSummary(); loadAnomalies(); loadQuota(); loadRecentLog(); });
     Vue.onUnmounted(() => _ctrl.abort());
-    return { summary, anomalies, filter, quota, recentLog, anomalyColumns, quotaTextClass, quotaBarClass, quotaBarWidth, loadAnomalies, exportAnomaliesCsv, confClass, flagBadge };
+    return { summary, anomalies, anomalyTotal, page, totalPages, filter, quota, recentLog, error, anomalyError, exporting, anomalyColumns, quotaTextClass, quotaBarClass, quotaBarWidth, loadAnomalies, applyFilter, goPage, reloadAll, exportAnomaliesCsv, confClass, flagBadge };
   }
 });

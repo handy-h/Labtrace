@@ -33,6 +33,8 @@ const app = createApp({
       currentSubjectName: "未选择",
       globalSearchQuery: "",
       allSubjects: [],
+      sidebarOpen: false,
+      subjectsError: "",
     };
   },
   computed: {
@@ -61,24 +63,50 @@ const app = createApp({
     this.currentView = hash;
     window.addEventListener("hashchange", () => {
       this.currentView = window.location.hash.replace("#", "") || "dashboard";
+      this.sidebarOpen = false;
     });
-    // 加载受检者列表缓存
-    api.listSubjects().then((r) => {
-      if (r.data) this.allSubjects = r.data;
-    });
+    // 全局刷新：受检者增删改 / 备份恢复成功后由各视图 dispatch
+    this._onSubjectsChanged = () => this.loadSubjects();
+    window.addEventListener("labtrace:subjects-changed", this._onSubjectsChanged);
+    this.loadSubjects();
     // 动态获取版本号
     api.ping().then((r) => {
-      if (r.data && r.data.version) this.appVersion = r.data.version;
-    }).catch(() => {});
+      if (r && r.data && r.data.version) this.appVersion = r.data.version;
+    }).catch((e) => { this.appVersion = "未知"; console.error("ping 失败", e); });
+  },
+  beforeUnmount() {
+    if (this._onSubjectsChanged) window.removeEventListener("labtrace:subjects-changed", this._onSubjectsChanged);
   },
   methods: {
+    loadSubjects() {
+      return fetchAllList((page, page_size) => api.listSubjects({ page, page_size })).then((list) => {
+        this.allSubjects = list;
+        this.subjectsError = "";
+        // 当前受检者已被删除/恢复后不存在时清除选择
+        if (this.currentSubjectId != null &&
+            !this.allSubjects.some((s) => String(s.id) === String(this.currentSubjectId))) {
+          this.currentSubjectId = null;
+          this.currentSubjectName = "未选择";
+        }
+      }).catch((e) => {
+        this.subjectsError = "受检者列表加载失败：" + ((e && e.message) || "未知错误");
+      });
+    },
     onSubjectChange(id, name) {
-      this.currentSubjectId = id;
-      this.currentSubjectName = name;
+      this.currentSubjectId = id != null ? id : null;
+      this.currentSubjectName = id != null ? (name || "未选择") : "未选择";
     },
     onSearchNavigate(view, id, name) {
+      // 保存待定位信息，目标视图挂载时 consumeSearchTarget(view) 消费；
+      // 若目标视图已挂载（同视图内搜索），靠事件通知它立即定位。
+      const target = { view, id, name, ts: Date.now() };
+      window.__labtraceSearchTarget = target;
+      this.globalSearchQuery = "";
+      this.sidebarOpen = false;
+      const sameView = this.currentView === view;
       this.currentView = view;
-      window.location.hash = view;
+      if (window.location.hash.replace("#", "") !== view) window.location.hash = view;
+      if (sameView) window.dispatchEvent(new CustomEvent("labtrace:search-target", { detail: target }));
     },
   },
 });

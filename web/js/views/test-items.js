@@ -3,11 +3,14 @@ const TestItemsView = Vue.defineComponent({
   template: `
   <div class="page">
     <h1 class="page-title">检验项目库</h1>
+    <div v-if="error" role="alert" class="error-banner" style="margin: 0 0 1rem">{{error}}
+      <button type="button" class="btn-ghost" @click="load">重试</button>
+    </div>
 
     <!-- 统计卡片 -->
     <div class="stats-grid">
       <div class="stat-card">
-        <div class="stat-label">标准项目</div>
+        <div class="stat-label">标准项目（当前筛选）</div>
         <div class="stat-value">{{items.length}}</div>
       </div>
       <div class="stat-card">
@@ -27,12 +30,13 @@ const TestItemsView = Vue.defineComponent({
     <!-- 检验项目表 -->
     <div class="card">
       <div class="toolbar">
-        <select v-model="category" @change="load" class="form-select" style="width: auto">
-          <option value="">全部分类</option><option value="血常规">血常规</option><option value="生化">生化</option><option value="免疫">免疫</option><option value="其他">其他</option>
+        <select v-model="category" @change="loadItems" class="form-select" style="width: auto" aria-label="按分类筛选">
+          <option value="">全部分类</option><option v-for="cat in categories" :key="cat" :value="cat">{{cat}}</option>
         </select>
+        <span class="text-xs" style="color: var(--color-text-muted)">当前筛选 {{items.length}} 项</span>
         <button @click="showAddItem = true" class="btn btn-primary btn-sm">+ 新增项目</button>
       </div>
-      <data-table :columns="itemColumns" :data="items" empty-text="暂无项目">
+      <data-table :columns="itemColumns" :data="items" :highlight-id="highlightId" :empty-text="error ? '加载失败' : '暂无项目'">
         <template #cell-code="{ row }">
           <span class="cell-mono">{{row.code}}</span>
         </template>
@@ -110,13 +114,12 @@ const TestItemsView = Vue.defineComponent({
 
     <!-- ===== 弹窗区域 ===== -->
 
+    <datalist id="test-item-categories"><option v-for="cat in categories" :key="cat" :value="cat"></option></datalist>
     <!-- 新增项目 -->
-    <crud-modal title="新增检验项目" :visible="showAddItem" @close="showAddItem=false" @save="addItem">
+    <crud-modal title="新增检验项目" :visible="showAddItem" :saving="saving" @close="showAddItem=false" @save="addItem">
       <input v-model="newItem.code" placeholder="编码" class="form-input mb-2">
       <input v-model="newItem.standard_name" placeholder="标准名称" class="form-input mb-2">
-      <select v-model="newItem.category" class="form-select mb-2">
-        <option value="血常规">血常规</option><option value="生化">生化</option><option value="免疫">免疫</option><option value="其他">其他</option>
-      </select>
+      <input v-model="newItem.category" placeholder="分类（可输入新分类）" class="form-input mb-2" list="test-item-categories" aria-label="分类">
       <input v-model="newItem.default_unit" placeholder="默认单位" class="form-input mb-2">
       <select v-model="newItem.value_type" class="form-select">
         <option value="numeric">数值型</option><option value="titer">滴度型</option><option value="qualitative">半定量</option>
@@ -124,12 +127,10 @@ const TestItemsView = Vue.defineComponent({
     </crud-modal>
 
     <!-- 编辑项目 -->
-    <crud-modal title="编辑检验项目" :visible="showEditItem" @close="showEditItem=false" @save="saveEditItem">
+    <crud-modal title="编辑检验项目" :visible="showEditItem" :saving="saving" @close="showEditItem=false" @save="saveEditItem">
       <input v-model="editItemForm.code" placeholder="编码" class="form-input mb-2">
       <input v-model="editItemForm.standard_name" placeholder="标准名称" class="form-input mb-2">
-      <select v-model="editItemForm.category" class="form-select mb-2">
-        <option value="血常规">血常规</option><option value="生化">生化</option><option value="免疫">免疫</option><option value="其他">其他</option>
-      </select>
+      <input v-model="editItemForm.category" placeholder="分类（可输入新分类）" class="form-input mb-2" list="test-item-categories" aria-label="分类">
       <input v-model="editItemForm.default_unit" placeholder="默认单位" class="form-input mb-2">
       <select v-model="editItemForm.value_type" class="form-select">
         <option value="numeric">数值型</option><option value="titer">滴度型</option><option value="qualitative">半定量</option>
@@ -150,7 +151,7 @@ const TestItemsView = Vue.defineComponent({
           <select v-model="aliasForm.hospital_id" class="form-select" style="width: auto">
             <option value="">无医院</option><option v-for="h in hospitals" :key="h.id" :value="h.id">{{h.name}}</option>
           </select>
-          <button @click="addAlias" class="btn btn-primary btn-sm">新增</button>
+          <button @click="addAlias" :disabled="saving" class="btn btn-primary btn-sm">{{saving ? '新增中…' : '新增'}}</button>
         </div>
         <div class="modal-footer">
           <button @click="showAliasModal=false" class="btn btn-secondary">关闭</button>
@@ -164,7 +165,7 @@ const TestItemsView = Vue.defineComponent({
         <h2 class="modal-title">参考区间 — {{refTargetItem.standard_name}}</h2>
         <data-table :columns="refTableColumns" :data="refList" compact empty-text="暂无参考区间">
           <template #cell-age_range="{ row }">
-            {{row.age_min}}-{{row.age_max}}{{row.age_unit || '岁'}}
+            {{row.age_min != null ? row.age_min : '不限'}}-{{row.age_max != null ? row.age_max : '不限'}}{{row.age_unit || '岁'}}
           </template>
           <template #cell-value_min="{ row }">
             {{row.value_min != null ? row.value_min : '-'}}
@@ -184,12 +185,12 @@ const TestItemsView = Vue.defineComponent({
             <select v-model="refForm.gender" class="form-select">
               <option value="不限">不限</option><option value="男">男</option><option value="女">女</option>
             </select>
-            <input v-model.number="refForm.age_min" type="number" placeholder="年龄下限" class="form-input">
-            <input v-model.number="refForm.age_max" type="number" placeholder="年龄上限" class="form-input">
+            <input v-model.number="refForm.age_min" type="number" step="any" placeholder="年龄下限（留空=不限）" class="form-input">
+            <input v-model.number="refForm.age_max" type="number" step="any" placeholder="年龄上限（留空=不限）" class="form-input">
           </div>
           <div class="grid grid-cols-3 gap-2 mb-2">
-            <input v-model.number="refForm.value_min" type="number" placeholder="下限值" class="form-input">
-            <input v-model.number="refForm.value_max" type="number" placeholder="上限值" class="form-input">
+            <input v-model.number="refForm.value_min" type="number" step="any" placeholder="下限值（留空=不限）" class="form-input">
+            <input v-model.number="refForm.value_max" type="number" step="any" placeholder="上限值（留空=不限）" class="form-input">
             <select v-model="refForm.value_type" class="form-select">
               <option value="numeric">数值型</option><option value="titer">滴度型</option><option value="qualitative">半定量</option>
             </select>
@@ -199,7 +200,7 @@ const TestItemsView = Vue.defineComponent({
           </div>
           <div class="flex gap-2 justify-end">
             <button v-if="editingRefId" @click="cancelEditRef" class="btn btn-secondary btn-sm">取消编辑</button>
-            <button @click="saveRef" class="btn btn-primary btn-sm">{{editingRefId ? '更新' : '新增'}}</button>
+            <button @click="saveRef" :disabled="saving" class="btn btn-primary btn-sm">{{saving ? '保存中…' : (editingRefId ? '更新' : '新增')}}</button>
           </div>
         </div>
         <div class="modal-footer">
@@ -209,43 +210,51 @@ const TestItemsView = Vue.defineComponent({
     </div>
 
     <!-- 单位转换弹窗 -->
-    <crud-modal :title="(editingUcId ? '编辑' : '新增') + '单位转换'" :visible="showUcModal" @close="showUcModal=false" @save="saveUc">
+    <crud-modal :title="(editingUcId ? '编辑' : '新增') + '单位转换'" :visible="showUcModal" :saving="saving" @close="showUcModal=false" @save="saveUc">
       <select v-model="ucForm.test_item_id" class="form-select mb-2">
         <option value="">选择项目</option><option v-for="it in items" :key="it.id" :value="it.id">{{it.standard_name}}</option>
       </select>
       <input v-model="ucForm.source_unit" placeholder="源单位" class="form-input mb-2">
       <input v-model="ucForm.target_unit" placeholder="目标单位" class="form-input mb-2">
       <input v-model="ucForm.formula" placeholder="公式 (如: x*18)" class="form-input mb-2">
-      <input v-model="ucForm.example_input" placeholder="示例输入" class="form-input mb-2">
-      <input v-model="ucForm.example_output" placeholder="示例输出" class="form-input">
+      <input v-model.number="ucForm.example_input" type="number" step="any" placeholder="示例输入（数字）" class="form-input mb-2">
+      <input v-model.number="ucForm.example_output" type="number" step="any" placeholder="示例输出（数字）" class="form-input">
     </crud-modal>
 
     <!-- 计算规则弹窗 -->
-    <crud-modal :title="(editingCrId ? '编辑' : '新增') + '计算规则'" :visible="showCrModal" @close="showCrModal=false" @save="saveCr">
+    <crud-modal :title="(editingCrId ? '编辑' : '新增') + '计算规则'" :visible="showCrModal" :saving="saving" @close="showCrModal=false" @save="saveCr">
       <input v-model="crForm.name" placeholder="规则名称" class="form-input mb-2">
       <input v-model="crForm.formula" placeholder="公式 (如: TP=ALB+GLOB)" class="form-input mb-2">
-      <input v-model="crForm.threshold" type="number" placeholder="偏差阈值" class="form-input mb-2">
-      <input v-model="crForm.threshold_unit" placeholder="阈值单位" class="form-input">
+      <input v-model.number="crForm.threshold" type="number" step="any" placeholder="偏差阈值（数字）" class="form-input mb-2">
     </crud-modal>
 
     <!-- 医院规则弹窗 -->
-    <crud-modal :title="(editingHrId ? '编辑' : '新增') + '医院解析规则'" :visible="showHrModal" @close="showHrModal=false" @save="saveHr">
+    <crud-modal :title="(editingHrId ? '编辑' : '新增') + '医院解析规则'" :visible="showHrModal" :saving="saving" @close="showHrModal=false" @save="saveHr">
       <select v-model="hrForm.hospital_id" class="form-select mb-2">
         <option value="">选择医院</option><option v-for="h in hospitals" :key="h.id" :value="h.id">{{h.name}}</option>
       </select>
       <input v-model="hrForm.rule_name" placeholder="规则名称" class="form-input mb-2">
       <textarea v-model="hrForm.column_mappings" placeholder="列映射 (JSON)" class="form-input mb-2" rows="3"></textarea>
-      <textarea v-model="hrForm.unit_conversions" placeholder="单位转换 (JSON, 可选)" class="form-input mb-2" rows="2"></textarea>
-      <input v-model="hrForm.notes_column" type="number" placeholder="备注列位置 (可选)" class="form-input">
     </crud-modal>
   </div>`,
   setup() {
     const items = Vue.ref([]);
+    const allItems = Vue.ref([]); // 全量（生成分类下拉）
     const conversions = Vue.ref([]);
     const calcRules = Vue.ref([]);
     const hospitalRules = Vue.ref([]);
     const hospitals = Vue.ref([]);
     const category = Vue.ref('');
+    const error = Vue.ref('');
+    const saving = Vue.ref(false);
+    const highlightId = Vue.ref(null);
+    let itemSeq = 0;
+
+    const categories = Vue.computed(() => {
+      const cats = [...new Set(allItems.value.map(it => it.category).filter(Boolean))];
+      cats.sort();
+      return cats;
+    });
 
     const itemColumns = [
       { key: 'code', label: '编码', mono: true },
@@ -289,126 +298,189 @@ const TestItemsView = Vue.defineComponent({
       { key: 'actions', label: '操作', width: '8rem' },
     ];
 
-    // 项目CRUD
     const showAddItem = Vue.ref(false);
-    const newItem = Vue.ref({ code: '', standard_name: '', category: '血常规', default_unit: '', value_type: 'numeric' });
+    const newItem = Vue.ref({ code: '', standard_name: '', category: '', default_unit: '', value_type: 'numeric' });
     const showEditItem = Vue.ref(false);
     const editItemForm = Vue.ref({});
     const editingItemId = Vue.ref(null);
 
-    // 别名管理
     const showAliasModal = Vue.ref(false);
     const aliasTargetItem = Vue.ref({});
     const aliasList = Vue.ref([]);
     const aliasForm = Vue.ref({ alias_name: '', hospital_id: '' });
 
-    // 参考区间
     const showRefModal = Vue.ref(false);
     const refTargetItem = Vue.ref({});
     const refList = Vue.ref([]);
-    const refForm = Vue.ref({ gender: '不限', age_min: 0, age_max: 18, value_min: '', value_max: '', value_type: 'numeric', qualitative_value: '' });
+    const emptyRefForm = () => ({ gender: '不限', age_min: '', age_max: '', value_min: '', value_max: '', value_type: 'numeric', qualitative_value: '' });
+    const refForm = Vue.ref(emptyRefForm());
     const editingRefId = Vue.ref(null);
 
-    // 单位转换
     const showUcModal = Vue.ref(false);
     const ucForm = Vue.ref({ test_item_id: '', source_unit: '', target_unit: '', formula: '', example_input: '', example_output: '' });
     const editingUcId = Vue.ref(null);
 
-    // 计算规则
     const showCrModal = Vue.ref(false);
-    const crForm = Vue.ref({ name: '', formula: '', threshold: '', threshold_unit: '' });
+    const crForm = Vue.ref({ name: '', formula: '', threshold: '' });
     const editingCrId = Vue.ref(null);
 
-    // 医院规则
     const showHrModal = Vue.ref(false);
-    const hrForm = Vue.ref({ hospital_id: '', rule_name: '', column_mappings: '{}', unit_conversions: '{}', notes_column: '' });
+    const hrForm = Vue.ref({ hospital_id: '', rule_name: '', column_mappings: '{}' });
     const editingHrId = Vue.ref(null);
     const hrHospitalId = Vue.ref('');
 
+    function fail(prefix, e) { if (e) error.value = prefix + '：' + (e.message || '未知错误'); }
+
+    async function loadItems() {
+      const my = ++itemSeq;
+      try {
+        const list = await fetchAllList((page, page_size) =>
+          api.listTestItems({ category: category.value || null, page, page_size }));
+        if (my !== itemSeq) return;
+        items.value = list;
+        if (!category.value) allItems.value = items.value;
+        error.value = '';
+        if (highlightId.value != null) scrollToHighlighted();
+      } catch (e) {
+        if (my !== itemSeq) return;
+        items.value = [];
+        fail('检验项目加载失败', e);
+      }
+    }
     function load() {
-      api.listTestItems(category.value).then(r => { if (r.data) items.value = r.data; });
-      api.listUnitConversions().then(r => { if (r.data) conversions.value = r.data; });
-      api.listCalcRules().then(r => { if (r.data) calcRules.value = r.data; });
-      api.listHospitals().then(r => { if (r.data) hospitals.value = r.data; });
+      loadItems();
+      api.listUnitConversions().then(r => { conversions.value = unwrapList(r); }).catch(e => fail('单位转换加载失败', e));
+      api.listCalcRules().then(r => { calcRules.value = unwrapList(r); }).catch(e => fail('计算规则加载失败', e));
+      api.listHospitals().then(r => { hospitals.value = unwrapList(r); }).catch(e => fail('医院加载失败', e));
       loadHospitalRules();
     }
     function loadHospitalRules() {
-      api.listHospitalRules(hrHospitalId.value || undefined).then(r => { if (r.data) hospitalRules.value = r.data; });
+      api.listHospitalRules(hrHospitalId.value || null)
+        .then(r => { hospitalRules.value = unwrapList(r); })
+        .catch(e => fail('医院规则加载失败', e));
     }
 
-    function addItem() {
-      api.createTestItem(newItem.value).then(r => {
-        if (r.code === 0) { showAddItem.value = false; newItem.value = { code: '', standard_name: '', category: '血常规', default_unit: '', value_type: 'numeric' }; load(); }
-      });
+    // 通用保存包装：防重复 + catch 提示
+    async function guard(fn, failText) {
+      if (saving.value) return false;
+      saving.value = true;
+      try { await fn(); return true; }
+      catch (e) { notifyError(e, failText); return false; }
+      finally { saving.value = false; }
+    }
+
+    async function addItem() {
+      const ok = await guard(async () => {
+        await api.createTestItem(newItem.value);
+        showAddItem.value = false;
+        newItem.value = { code: '', standard_name: '', category: '', default_unit: '', value_type: 'numeric' };
+        category.value = '';
+        load();
+      }, '新增项目失败');
+      return ok;
     }
     function openEditItem(it) {
       editingItemId.value = it.id;
       editItemForm.value = deepClone(it);
       showEditItem.value = true;
     }
-    function saveEditItem() {
-      api.updateTestItem(editingItemId.value, editItemForm.value).then(r => {
-        if (r.code === 0) { showEditItem.value = false; load(); }
-        else alert(r.message || '更新失败');
-      });
+    async function saveEditItem() {
+      await guard(async () => {
+        await api.updateTestItem(editingItemId.value, editItemForm.value);
+        showEditItem.value = false; load();
+      }, '更新项目失败');
     }
-    function deleteItem(id) { if (confirm('确认删除？')) api.deleteTestItem(id).then(r => { if (r.code !== 0) alert(r.message || '删除失败'); load(); }); }
+    async function deleteItem(id) {
+      if (!confirm('确认删除？')) return;
+      await guard(async () => { await api.deleteTestItem(id); load(); }, '删除项目失败');
+    }
 
-    function viewAliases(it) {
+    async function viewAliases(it) {
       aliasTargetItem.value = it;
       aliasForm.value = { alias_name: '', hospital_id: '' };
-      api.listAliases(it.id).then(r => { if (r.data) aliasList.value = r.data; });
+      aliasList.value = [];
       showAliasModal.value = true;
+      try { aliasList.value = unwrapList(await api.listAliases(it.id)); }
+      catch (e) { notifyError(e, '别名加载失败'); }
     }
-    function addAlias() {
-      if (!aliasForm.value.alias_name) return;
-      api.createAlias(aliasTargetItem.value.id, aliasForm.value).then(r => {
-        if (r.code === 0) { aliasForm.value = { alias_name: '', hospital_id: '' }; api.listAliases(aliasTargetItem.value.id).then(r2 => { if (r2.data) aliasList.value = r2.data; }); }
-        else alert(r.message || '新增失败');
-      });
+    async function refreshAliases() {
+      aliasList.value = unwrapList(await api.listAliases(aliasTargetItem.value.id));
     }
-    function deleteAlias(id) {
+    async function addAlias() {
+      if (!aliasForm.value.alias_name.trim()) return alert('请输入别名');
+      await guard(async () => {
+        await api.createAlias(aliasTargetItem.value.id, {
+          alias_name: aliasForm.value.alias_name.trim(),
+          hospital_id: aliasForm.value.hospital_id === '' ? null : Number(aliasForm.value.hospital_id),
+        });
+        aliasForm.value = { alias_name: '', hospital_id: '' };
+        await refreshAliases();
+      }, '新增别名失败');
+    }
+    async function deleteAlias(id) {
       if (!confirm('确认删除？')) return;
-      api.deleteAlias(id).then(r => {
-        if (r.code === 0) api.listAliases(aliasTargetItem.value.id).then(r2 => { if (r2.data) aliasList.value = r2.data; });
-        else alert(r.message || '删除失败');
-      });
+      await guard(async () => { await api.deleteAlias(id); await refreshAliases(); }, '删除别名失败');
     }
 
-    function viewRefIntervals(it) {
+    async function viewRefIntervals(it) {
       refTargetItem.value = it;
-      refForm.value = { gender: '不限', age_min: 0, age_max: 18, value_min: '', value_max: '', value_type: 'numeric', qualitative_value: '' };
+      refForm.value = emptyRefForm();
       editingRefId.value = null;
-      api.listRefIntervals(it.id).then(r => { if (r.data) refList.value = r.data; });
+      refList.value = [];
       showRefModal.value = true;
+      try { refList.value = unwrapList(await api.listRefIntervals(it.id)); }
+      catch (e) { notifyError(e, '参考区间加载失败'); }
     }
     function openEditRef(ri) {
       editingRefId.value = ri.id;
-      refForm.value = deepClone({ gender: ri.gender, age_min: ri.age_min, age_max: ri.age_max, value_min: ri.value_min, value_max: ri.value_max, value_type: ri.value_type, qualitative_value: ri.qualitative_value || '' });
+      refForm.value = {
+        gender: ri.gender || '不限',
+        age_min: ri.age_min != null ? ri.age_min : '',
+        age_max: ri.age_max != null ? ri.age_max : '',
+        value_min: ri.value_min != null ? ri.value_min : '',
+        value_max: ri.value_max != null ? ri.value_max : '',
+        value_type: ri.value_type || 'numeric',
+        qualitative_value: ri.qualitative_value || '',
+      };
     }
     function cancelEditRef() {
       editingRefId.value = null;
-      refForm.value = { gender: '不限', age_min: 0, age_max: 18, value_min: '', value_max: '', value_type: 'numeric', qualitative_value: '' };
+      refForm.value = emptyRefForm();
     }
-    function saveRef() {
-      if (refForm.value.age_min >= refForm.value.age_max) return alert('年龄下限不能大于上限');
-      if (editingRefId.value) {
-        api.updateRefInterval(editingRefId.value, refForm.value).then(r => {
-          if (r.code === 0) { cancelEditRef(); api.listRefIntervals(refTargetItem.value.id).then(r2 => { if (r2.data) refList.value = r2.data; }); }
-          else alert(r.message || '更新失败');
-        });
-      } else {
-        api.createRefInterval(refTargetItem.value.id, refForm.value).then(r => {
-          if (r.code === 0) { cancelEditRef(); api.listRefIntervals(refTargetItem.value.id).then(r2 => { if (r2.data) refList.value = r2.data; }); }
-          else alert(r.message || '新增失败');
-        });
+    async function refreshRefs() {
+      refList.value = unwrapList(await api.listRefIntervals(refTargetItem.value.id));
+    }
+    async function saveRef() {
+      const f = refForm.value;
+      const payload = {
+        gender: f.gender,
+        age_min: toNumberOrNull(f.age_min),
+        age_max: toNumberOrNull(f.age_max),
+        value_min: toNumberOrNull(f.value_min),
+        value_max: toNumberOrNull(f.value_max),
+        value_type: f.value_type,
+        qualitative_value: f.qualitative_value || '',
+      };
+      for (const [k, label] of [['age_min','年龄下限'],['age_max','年龄上限'],['value_min','下限值'],['value_max','上限值']]) {
+        if (payload[k] !== null && isNaN(payload[k])) return alert(label + '必须是数字');
       }
+      // 年龄相等允许，仅 min>max 不允许
+      if (payload.age_min !== null && payload.age_max !== null && payload.age_min > payload.age_max) {
+        return alert('年龄下限不能大于上限');
+      }
+      if (payload.value_min !== null && payload.value_max !== null && payload.value_min > payload.value_max) {
+        return alert('参考区间下限不能大于上限');
+      }
+      await guard(async () => {
+        if (editingRefId.value) await api.updateRefInterval(editingRefId.value, payload);
+        else await api.createRefInterval(refTargetItem.value.id, payload);
+        cancelEditRef();
+        await refreshRefs();
+      }, '保存参考区间失败');
     }
-    function deleteRef(id) {
+    async function deleteRef(id) {
       if (!confirm('确认删除？')) return;
-      api.deleteRefInterval(id).then(r => {
-        if (r.code === 0) api.listRefIntervals(refTargetItem.value.id).then(r2 => { if (r2.data) refList.value = r2.data; });
-      });
+      await guard(async () => { await api.deleteRefInterval(id); await refreshRefs(); }, '删除参考区间失败');
     }
 
     function openUcModal(uc) {
@@ -416,42 +488,94 @@ const TestItemsView = Vue.defineComponent({
       else { editingUcId.value = null; ucForm.value = { test_item_id: '', source_unit: '', target_unit: '', formula: '', example_input: '', example_output: '' }; }
       showUcModal.value = true;
     }
-    function saveUc() {
-      const fn = editingUcId.value ? api.updateUnitConversion(editingUcId.value, ucForm.value) : api.createUnitConversion(ucForm.value);
-      fn.then(r => { if (r.code === 0) { showUcModal.value = false; load(); } else alert(r.message || '保存失败'); });
+    async function saveUc() {
+      const payload = {
+        test_item_id: ucForm.value.test_item_id === '' ? null : Number(ucForm.value.test_item_id),
+        source_unit: ucForm.value.source_unit,
+        target_unit: ucForm.value.target_unit,
+        formula: ucForm.value.formula,
+        example_input: toNumberOrNull(ucForm.value.example_input),
+        example_output: toNumberOrNull(ucForm.value.example_output),
+      };
+      if (payload.example_input !== null && isNaN(payload.example_input)) return alert('示例输入必须是数字');
+      if (payload.example_output !== null && isNaN(payload.example_output)) return alert('示例输出必须是数字');
+      await guard(async () => {
+        if (editingUcId.value) await api.updateUnitConversion(editingUcId.value, payload);
+        else await api.createUnitConversion(payload);
+        showUcModal.value = false; load();
+      }, '保存单位转换失败');
     }
-    function deleteUc(id) { if (confirm('确认删除？')) api.deleteUnitConversion(id).then(r => { if (r.code !== 0) alert(r.message || '删除失败'); load(); }); }
+    async function deleteUc(id) {
+      if (!confirm('确认删除？')) return;
+      await guard(async () => { await api.deleteUnitConversion(id); load(); }, '删除单位转换失败');
+    }
 
     function openCrModal(cr) {
-      if (cr) { editingCrId.value = cr.id; crForm.value = deepClone(cr); }
-      else { editingCrId.value = null; crForm.value = { name: '', formula: '', threshold: '', threshold_unit: '' }; }
+      if (cr) { editingCrId.value = cr.id; crForm.value = { name: cr.name, formula: cr.formula, threshold: cr.threshold != null ? cr.threshold : '' }; }
+      else { editingCrId.value = null; crForm.value = { name: '', formula: '', threshold: '' }; }
       showCrModal.value = true;
     }
-    function saveCr() {
-      const fn = editingCrId.value ? api.updateCalcRule(editingCrId.value, crForm.value) : api.createCalcRule(crForm.value);
-      fn.then(r => { if (r.code === 0) { showCrModal.value = false; load(); } else alert(r.message || '保存失败'); });
+    async function saveCr() {
+      const threshold = toNumberOrNull(crForm.value.threshold);
+      if (threshold !== null && isNaN(threshold)) return alert('偏差阈值必须是数字');
+      const payload = { name: crForm.value.name, formula: crForm.value.formula, threshold };
+      await guard(async () => {
+        if (editingCrId.value) await api.updateCalcRule(editingCrId.value, payload);
+        else await api.createCalcRule(payload);
+        showCrModal.value = false; load();
+      }, '保存计算规则失败');
     }
-    function deleteCr(id) { if (confirm('确认删除？')) api.deleteCalcRule(id).then(r => { if (r.code !== 0) alert(r.message || '删除失败'); load(); }); }
+    async function deleteCr(id) {
+      if (!confirm('确认删除？')) return;
+      await guard(async () => { await api.deleteCalcRule(id); load(); }, '删除计算规则失败');
+    }
 
     function openHrModal(hr) {
       if (hr) {
         editingHrId.value = hr.id;
-        hrForm.value = deepClone({ hospital_id: hr.hospital_id, rule_name: hr.rule_name, column_mappings: hr.column_mappings, unit_conversions: hr.unit_conversions || '{}', notes_column: hr.notes_column || '' });
+        hrForm.value = { hospital_id: hr.hospital_id, rule_name: hr.rule_name, column_mappings: hr.column_mappings };
       } else {
         editingHrId.value = null;
-        hrForm.value = { hospital_id: '', rule_name: '', column_mappings: '{}', unit_conversions: '{}', notes_column: '' };
+        hrForm.value = { hospital_id: '', rule_name: '', column_mappings: '{}' };
       }
       showHrModal.value = true;
     }
-    function saveHr() {
-      const fn = editingHrId.value ? api.updateHospitalRule(editingHrId.value, hrForm.value) : api.createHospitalRule(hrForm.value);
-      fn.then(r => { if (r.code === 0) { showHrModal.value = false; loadHospitalRules(); } else alert(r.message || '保存失败'); });
+    async function saveHr() {
+      const payload = {
+        hospital_id: hrForm.value.hospital_id === '' ? null : Number(hrForm.value.hospital_id),
+        rule_name: hrForm.value.rule_name,
+        column_mappings: hrForm.value.column_mappings,
+      };
+      await guard(async () => {
+        if (editingHrId.value) await api.updateHospitalRule(editingHrId.value, payload);
+        else await api.createHospitalRule(payload);
+        showHrModal.value = false; loadHospitalRules();
+      }, '保存医院规则失败');
     }
-    function deleteHr(id) { if (confirm('确认删除？')) api.deleteHospitalRule(id).then(r => { if (r.code === 0) loadHospitalRules(); else alert(r.message || '删除失败'); }); }
+    async function deleteHr(id) {
+      if (!confirm('确认删除？')) return;
+      await guard(async () => { await api.deleteHospitalRule(id); loadHospitalRules(); }, '删除医院规则失败');
+    }
 
-    load();
+    // 搜索定位：清分类筛选后高亮目标项目行
+    function applySearchTarget(t) {
+      if (!t || t.view !== 'test-items') return;
+      highlightId.value = t.id;
+      category.value = '';
+      loadItems();
+    }
+    function onSearchTarget(e) { applySearchTarget(e.detail); }
+    Vue.onMounted(() => {
+      window.addEventListener('labtrace:search-target', onSearchTarget);
+      load();
+      const t = consumeSearchTarget('test-items');
+      if (t) applySearchTarget(t);
+    });
+    Vue.onUnmounted(() => window.removeEventListener('labtrace:search-target', onSearchTarget));
+
     return {
-      items, conversions, calcRules, hospitalRules, hospitals, category,
+      items, conversions, calcRules, hospitalRules, hospitals, category, categories,
+      error, saving, highlightId,
       itemColumns, ucColumns, crColumns, hrColumns, aliasTableColumns, refTableColumns,
       showAddItem, newItem, addItem,
       showEditItem, editItemForm, openEditItem, saveEditItem, deleteItem,
@@ -460,7 +584,7 @@ const TestItemsView = Vue.defineComponent({
       showUcModal, ucForm, editingUcId, openUcModal, saveUc, deleteUc,
       showCrModal, crForm, editingCrId, openCrModal, saveCr, deleteCr,
       showHrModal, hrForm, editingHrId, hrHospitalId, openHrModal, saveHr, deleteHr, loadHospitalRules,
-      load
+      load, loadItems
     };
   }
 });

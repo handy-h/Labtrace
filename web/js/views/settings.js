@@ -3,6 +3,9 @@ const SettingsView = Vue.defineComponent({
   template: `
   <div class="page">
     <h1 class="page-title">设置</h1>
+    <div v-if="error" role="alert" class="error-banner" style="margin: 0 0 1rem">{{error}}
+      <button type="button" class="btn-ghost" @click="reloadAll">重试</button>
+    </div>
 
     <!-- OCR 配额管理 -->
     <div class="card" style="margin-top: var(--card-gap)">
@@ -18,7 +21,7 @@ const SettingsView = Vue.defineComponent({
       <div class="form-row" style="margin-top: 0.5rem">
         <span class="text-xs" style="color: var(--color-text-secondary)">校准用量</span>
         <input v-model="editUsed" type="number" class="form-input" style="width: 5rem" min="0">
-        <button @click="saveQuota" class="btn btn-primary btn-sm">校准</button>
+        <button @click="saveQuota" :disabled="savingQuota" class="btn btn-primary btn-sm">{{savingQuota ? '校准中…' : '校准'}}</button>
         <span class="text-xs" style="color: var(--color-text-muted)" v-if="quota">当前月份 {{quota.year_month}}</span>
       </div>
     </div>
@@ -35,13 +38,13 @@ const SettingsView = Vue.defineComponent({
         </template>
         <template #cell-actions="{ row }">
           <button @click="openHospModal(row)" class="btn-ghost">编辑</button>
-          <button @click="deleteHospital(row.id)" class="btn-ghost danger">删除</button>
+          <button @click="deleteHospital(row.id)" :disabled="busy" class="btn-ghost danger">删除</button>
         </template>
       </data-table>
     </div>
 
     <!-- 医院弹窗 -->
-    <crud-modal :title="(editingHospId ? '编辑' : '新增') + '医院'" :visible="showHospModal" @close="showHospModal=false" @save="saveHospital">
+    <crud-modal :title="(editingHospId ? '编辑' : '新增') + '医院'" :visible="showHospModal" :saving="savingHosp" @close="showHospModal=false" @save="saveHospital">
       <input v-model="hospForm.name" placeholder="医院名称" class="form-input mb-2">
       <select v-model="hospForm.level" class="form-select">
         <option value="">请选择医院级别</option>
@@ -57,9 +60,9 @@ const SettingsView = Vue.defineComponent({
       <h2 class="page-subtitle">备份与恢复</h2>
       <div class="form-row" style="margin-bottom: 0.75rem">
         <input v-model="backupDesc" placeholder="备份描述" class="form-input" style="max-width: 20rem">
-        <button @click="doExport" class="btn btn-primary btn-sm">导出备份</button>
-        <label class="btn btn-secondary btn-sm" style="cursor: pointer">
-          导入备份 <input type="file" @change="doImport" accept=".zip" class="hidden">
+        <button @click="doExport" :disabled="exporting" class="btn btn-primary btn-sm">{{exporting ? '导出中…' : '导出备份'}}</button>
+        <label class="btn btn-secondary btn-sm" :style="{ cursor: importing ? 'not-allowed' : 'pointer', opacity: importing ? 0.5 : 1 }">
+          {{importing ? '恢复中…' : '导入备份（将覆盖当前数据库）'}} <input type="file" @change="doImport" accept=".zip" class="hidden" :disabled="importing">
         </label>
       </div>
       <data-table v-if="backups.length" :columns="backupColumns" :data="backups" empty-text="">
@@ -67,7 +70,7 @@ const SettingsView = Vue.defineComponent({
           {{(row.file_size/1024).toFixed(1)}}KB
         </template>
         <template #cell-actions="{ row }">
-          <button @click="deleteBackup(row.id)" class="btn-ghost danger">删除</button>
+          <button @click="deleteBackup(row.id)" :disabled="busy" class="btn-ghost danger">删除</button>
         </template>
       </data-table>
     </div>
@@ -122,6 +125,13 @@ const SettingsView = Vue.defineComponent({
     const quota = Vue.ref(null);
     const editUsed = Vue.ref('');
     const _ctrl = new AbortController();
+    const error = Vue.ref('');
+    const savingQuota = Vue.ref(false);
+    const savingHosp = Vue.ref(false);
+    const exporting = Vue.ref(false);
+    const importing = Vue.ref(false);
+    const busy = Vue.ref(false);
+    function fail(prefix, e) { if (e) error.value = prefix + '：' + (e.message || '未知错误'); }
 
     // 检验项目分类
     const testItems = Vue.ref([]);
@@ -187,37 +197,70 @@ const SettingsView = Vue.defineComponent({
     function loadQuota() {
       api.getOCRQuota(_ctrl.signal).then(r => {
         if (r && r.data) { quota.value = r.data; editUsed.value = String(r.data.used_count); }
-      });
+      }).catch(e => fail('OCR 配额加载失败', e));
     }
-    function saveQuota() {
-      if (!quota.value) return;
+    async function saveQuota() {
+      if (!quota.value || savingQuota.value) return;
       const used = parseInt(editUsed.value);
       if (isNaN(used) || used < 0) return alert('请输入有效数字');
-      api.updateOCRQuota({ year_month: quota.value.year_month, used_count: used }).then(r => {
-        if (r.code === 0) { alert('用量已校准'); loadQuota(); }
-        else alert(r.message || '校准失败');
-      });
+      savingQuota.value = true;
+      try {
+        await api.updateOCRQuota({ year_month: quota.value.year_month, used_count: used });
+        alert('用量已校准'); loadQuota();
+      } catch (e) { notifyError(e, '校准失败'); }
+      finally { savingQuota.value = false; }
     }
 
-    function loadBackups() { api.listBackups(_ctrl.signal).then(r => { if (r && r.data) backups.value = r.data; }); }
-    function loadAudit() { api.listAuditLogs(null, _ctrl.signal).then(r => { if (r && r.data) auditLogs.value = r.data; }); }
-    function loadHospitals() { api.listHospitals(_ctrl.signal).then(r => { if (r && r.data) hospitals.value = r.data; }); }
-    function loadTestItems() { api.listTestItems(null, _ctrl.signal).then(r => { if (r && r.data) testItems.value = r.data; }); }
-    function doExport() {
-      api.exportBackup(backupDesc.value).then(r => {
-        if (r.code === 0) { alert('备份成功: ' + r.data.filename); backupDesc.value = ''; loadBackups(); }
-      });
+    function loadBackups() { api.listBackups(_ctrl.signal).then(r => { if (r) backups.value = unwrapList(r); }).catch(e => fail('备份列表加载失败', e)); }
+    function loadAudit() { api.listAuditLogs({ page: 1, page_size: 50 }, _ctrl.signal).then(r => { if (r) auditLogs.value = unwrapList(r); }).catch(e => fail('审计日志加载失败', e)); }
+    function loadHospitals() { api.listHospitals(_ctrl.signal).then(r => { if (r) hospitals.value = unwrapList(r); }).catch(e => fail('医院列表加载失败', e)); }
+    function loadTestItems() { fetchAllList((page, page_size) => api.listTestItems({ page, page_size }, _ctrl.signal)).then(list => { testItems.value = list; }).catch(e => fail('检验项目加载失败', e)); }
+    async function doExport() {
+      if (exporting.value) return;
+      exporting.value = true;
+      try {
+        const r = await api.exportBackup(backupDesc.value);
+        alert('备份成功: ' + ((r.data && r.data.filename) || ''));
+        backupDesc.value = ''; loadBackups();
+      } catch (e) { notifyError(e, '导出备份失败'); }
+      finally { exporting.value = false; }
     }
-    function doImport(e) {
+    async function doImport(e) {
       const file = e.target.files[0];
-      if (!file) return;
-      const fd = new FormData();
-      fd.append('file', file);
-      api.importBackup(fd).then(r => {
-        if (r.code === 0) alert('恢复成功'); else alert('恢复失败: ' + r.message);
-      });
+      e.target.value = ''; // 允许再次选择同一文件
+      if (!file || importing.value) return;
+      // 文件类型/大小校验（服务端上传上限 32MB）
+      if (!/\.zip$/i.test(file.name)) return alert('请选择 .zip 备份文件');
+      if (file.size === 0) return alert('备份文件为空');
+      if (file.size > 32 * 1024 * 1024) return alert('备份文件超过 32MB 上限');
+      const sizeText = file.size >= 1024 * 1024
+        ? (file.size / 1024 / 1024).toFixed(1) + ' MB'
+        : Math.max(1, Math.round(file.size / 1024)) + ' KB';
+      if (!confirm('恢复备份将覆盖当前数据库，现有数据会被替换且不可撤销。\n\n文件：' + file.name + '（' + sizeText + '）\n\n确认继续恢复吗？')) return;
+      if (!confirm('再次确认：当前数据库将被该备份完全覆盖。确定恢复？')) return;
+      importing.value = true;
+      try {
+        const fd = new FormData();
+        fd.append('file', file);
+        await api.importBackup(fd);
+        alert('恢复成功');
+        // 全局刷新受检者等缓存，并刷新本页全部数据
+        window.dispatchEvent(new CustomEvent('labtrace:subjects-changed'));
+        reloadAll();
+      } catch (err) { notifyError(err, '恢复失败'); }
+      finally { importing.value = false; }
     }
-    function deleteBackup(id) { if (confirm('确认删除？')) api.deleteBackup(id).then(() => loadBackups()).catch(() => {}); }
+    async function deleteBackup(id) {
+      if (busy.value || !confirm('确认删除该备份？')) return;
+      busy.value = true;
+      try { await api.deleteBackup(id); loadBackups(); }
+      catch (e) { notifyError(e, '删除备份失败'); }
+      finally { busy.value = false; }
+    }
+    function reloadAll() {
+      error.value = '';
+      loadBackups(); loadAudit(); loadHospitals(); loadQuota(); loadTestItems();
+    }
 
     function openHospModal(h) {
       if (h) {
@@ -229,29 +272,34 @@ const SettingsView = Vue.defineComponent({
       }
       showHospModal.value = true;
     }
-    function saveHospital() {
-      const fn = editingHospId.value ? api.updateHospital(editingHospId.value, hospForm.value) : api.createHospital(hospForm.value);
-      fn.then(r => {
-        if (r.code === 0) { showHospModal.value = false; loadHospitals(); }
-        else alert(r.message || '保存失败');
-      });
+    async function saveHospital() {
+      if (savingHosp.value) return;
+      if (!hospForm.value.name.trim()) return alert('请输入医院名称');
+      savingHosp.value = true;
+      try {
+        if (editingHospId.value) await api.updateHospital(editingHospId.value, hospForm.value);
+        else await api.createHospital(hospForm.value);
+        showHospModal.value = false; loadHospitals();
+      } catch (e) { notifyError(e, '保存失败'); }
+      finally { savingHosp.value = false; }
     }
-    function deleteHospital(id) {
-      if (!confirm('确认删除？')) return;
-      api.deleteHospital(id).then(r => {
-        if (r.code === 0) loadHospitals();
-        else alert(r.message || '删除失败');
-      });
+    async function deleteHospital(id) {
+      if (busy.value || !confirm('确认删除？')) return;
+      busy.value = true;
+      try { await api.deleteHospital(id); loadHospitals(); }
+      catch (e) { notifyError(e, '删除失败'); }
+      finally { busy.value = false; }
     }
 
-    Vue.onMounted(() => { loadBackups(); loadAudit(); loadHospitals(); loadQuota(); loadTestItems(); });
+    Vue.onMounted(reloadAll);
     Vue.onUnmounted(() => _ctrl.abort());
     return {
       backupDesc, backups, auditLogs, hospitals, showHospModal, hospForm, editingHospId,
       quota, editUsed, quotaPct, quotaTextClass, quotaBarClass,
       hospitalColumns, backupColumns, auditColumns, testItemColumns,
       testItems, filteredTestItems, testItemCategories, testItemCategoryFilter, testItemsByCategory,
-      doExport, doImport, deleteBackup, openHospModal, saveHospital, deleteHospital, saveQuota
+      doExport, doImport, deleteBackup, openHospModal, saveHospital, deleteHospital, saveQuota,
+      error, savingQuota, savingHosp, exporting, importing, busy, reloadAll
     };
   }
 });

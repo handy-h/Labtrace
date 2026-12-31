@@ -1,7 +1,8 @@
 # LabTrace .gitignore
 
 # 编译产物
-labtrace
+/labtrace
+/labtrace.exe
 *.exe
 *.dll
 *.so
@@ -10,9 +11,8 @@ labtrace
 # 测试
 *.test
 *.out
-/example/
 
-# Go 依赖
+# Go 依赖（根目录 vendor；web/vendor 是已入库的前端库，不要忽略）
 /vendor/
 
 # 前端 (Vue 3)
@@ -23,7 +23,6 @@ dist/
 package-lock.json
 yarn.lock
 pnpm-lock.yaml
-web/lib/
 
 # IDE
 .idea/
@@ -33,37 +32,44 @@ web/lib/
 *.swo
 *~
 
-# 环境配置（含密钥，禁止提交）
+# 环境配置（含密钥，禁止提交；仅示例文件入库）
 .env
-.env.test
-.env.local
-.env.*.local
+.env.*
+!.env.example
 
-# 数据目录（运行时生成）
-data/labtrace.db
-data/labtrace.db-wal
-data/labtrace.db-shm
-data/uploads/
-data/backups/
+# 本地 AI 工具配置（含 token，禁止提交；仅示例文件入库）
+.codex/*
+!.codex/config.example.toml
+code-context-mcp
+start-mcp.sh
+.code-context-index-state.json
+opencode.json
+.workbuddy/
+.trae/documents/
+
+# 数据与备份（运行时生成，含医疗数据，禁止提交）
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.zip
+
+# 密钥文件
+*.pem
+*.key
+*.p12
+*.pfx
 
 # OS
 .DS_Store
 Thumbs.db
 
-# 日志
+# 日志与 PID
 *.log
+.labtrace.pid
 
 # 临时文件
 /tmp/
-
-
-# mcp
-code-context-mcp
-start-mcp.sh
-.code-context-index-state.json
-opencode.json
-.labtrace.pid
-.trae/documents/
-
-# AI 工作记忆（本地保留，不入库）
-.workbuddy/

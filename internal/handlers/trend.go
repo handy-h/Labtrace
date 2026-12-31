@@ -1,8 +1,7 @@
-﻿package handlers
+package handlers
 
 import (
 	"net/http"
-	"strconv"
 
 	"labtrace/internal/models"
 	"labtrace/internal/services"
@@ -12,20 +11,36 @@ import (
 
 // GetTrendData handles trend data query.
 func GetTrendData(c *gin.Context) {
-	subjectID, _ := strconv.ParseInt(c.Query("subject_id"), 10, 64)
-	testItemID, _ := strconv.ParseInt(c.Query("test_item_id"), 10, 64)
+	subjectID, ok := parseQueryID(c, "subject_id", true)
+	if !ok {
+		return
+	}
+	testItemID, ok := parseQueryID(c, "test_item_id", false)
+	if !ok {
+		return
+	}
 	dateFrom := c.Query("date_from")
 	dateTo := c.Query("date_to")
-
-	if subjectID == 0 {
-		c.JSON(http.StatusBadRequest, models.Error("subject_id is required"))
+	if dateFrom != "" && !isValidDate(dateFrom) {
+		badRequest(c, "date_from 必须为有效的 YYYY-MM-DD 日期")
+		return
+	}
+	if dateTo != "" && !isValidDate(dateTo) {
+		badRequest(c, "date_to 必须为有效的 YYYY-MM-DD 日期")
+		return
+	}
+	if dateFrom != "" && dateTo != "" && dateFrom > dateTo {
+		badRequest(c, "date_from 不能晚于 date_to")
 		return
 	}
 
 	data, err := services.GetTrendData(subjectID, testItemID, dateFrom, dateTo)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, models.Error(sanitizeError(err)))
+		serverError(c, err)
 		return
+	}
+	if data == nil {
+		data = []services.TrendDataPoint{}
 	}
 
 	c.JSON(http.StatusOK, models.Success(data))
